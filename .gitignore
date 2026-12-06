@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments
+.venv/
+venv/
+.env
+.env.*
+
+# Build output
+build/
+dist/
+
+# Local tool settings: launch configs and permissions hold machine-specific paths
+.claude/
+.vscode/
+.idea/
+
+# Runtime data belongs in the data directory, never in the repository
+*.log
+*.sqlite3
+*.sqlite3-*
+*.gguf
+*.pth
+*.safetensors
+*.onnx
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,28 +1,65 @@
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict, deque
+import json
 from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
 
 from .audio import MAX_SAMPLE_BYTES, RATE, encode, read_wav
-from .catalog import MODELS, SPEAKER_NAME, validate_assets, validate_device, speakers_at
-from .database import Database, RunnerError
-from .inference import Inference
+from .catalog import BACKENDS, MODELS, QWEN_SPEAKERS, valid_device
+from .database import Database, RunnerError, now
+from .inference import NO_WINDOW, Inference, child_env
 from .text import plan_text
+from .verify import check, locate, scan
+
+READY = ("downloaded", "specified")
+GENERATION_LIMIT = 30
+PARAM_LABELS = {"language": "语言", "speaker": "内置音色", "instructions": "声音描述",
+                "sample_id": "参考音", "speaker_only": "仅使用音色"}
+
+
+def run_probe(settings):
+    """Check a backend in the Python it will actually run in."""
+    def probe(backend):
+        python = settings.runtime_python.get(backend, sys.executable)
+        try:
+            result = subprocess.run([python, "-m", "tts_faster_runner.probe", backend], capture_output=True,
+                                    text=True, encoding="utf-8", errors="replace", timeout=180,
+                                    env=child_env(), creationflags=NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"state": "unavailable", "message": f"无法运行检测：{exc}"}
+        for line in reversed(result.stdout.splitlines()):
+            if line.startswith("{"):
+                try:
+                    return json.loads(line)
+                except ValueError:
+                    break
+        lines = result.stderr.strip().splitlines()
+        return {"state": "unavailable", "message": lines[-1] if lines else "检测没有返回结果。"}
+    return probe
 
 
 class Runner:
-    def __init__(self, settings, inference=None):
+    def __init__(self, settings, inference=None, probe=None):
         self.settings = settings
         settings.prepare()
         self.db = Database(settings.root / "runner.sqlite3")
         self.inference = inference if inference is not None else Inference(settings)
+        self.probe = probe or run_probe(settings)
+        self.lock = threading.Lock()
         self.downloads = {}
-        self.download_lock = threading.Lock()
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-download")
-
-    def _directory(self, value):
-        return (self.settings.root / Path(value).expanduser()).resolve()
+        self.backends = {key: {"state": "checking"} for key in BACKENDS}
+        self.detection = []
+        self.generations = OrderedDict()
+        self.errors = deque(maxlen=20)
+        # Unsaved generations do not outlive the service.
+        for path in settings.generations_dir.glob("*.wav"):
+            path.unlink(missing_ok=True)
+        self.detect()
 
     @staticmethod
     def model(model_id):
@@ -30,88 +67,322 @@ class Runner:
             raise RunnerError("未找到指定模型。", "model_not_found", 404)
         return MODELS[model_id]
 
-    def _runtime(self, runtime_id, db):
-        runtime = self.db.get("runtimes", runtime_id, db)
-        model = self.model(runtime["model_id"])
-        directory = self._directory(runtime["directory"])
-        return runtime | {"directory": str(directory), "adapter": model.adapter,
-                          "speakers": speakers_at(model, directory)}
+    def _error(self, message):
+        with self.lock:
+            self.errors.appendleft({"time": now(), "message": message})
+
+    # Runtime environment
+
+    def detect(self, wait=False):
+        with self.lock:
+            if not any(thread.is_alive() for thread in self.detection):
+                self.backends = {key: {"state": "checking"} for key in BACKENDS}
+                self.detection = [threading.Thread(target=self._detect, args=(key,), daemon=True) for key in BACKENDS]
+                for thread in self.detection:
+                    thread.start()
+            threads = list(self.detection)
+        if wait:
+            for thread in threads:
+                thread.join()
+
+    def _detect(self, backend):
+        try:
+            report = self.probe(backend)
+        except Exception as exc:
+            report = {"state": "unavailable", "message": str(exc)}
+        report = {"devices": [], "notes": [], "message": "", "version": ""} | report
+        with self.lock:
+            self.backends[backend] = report
+
+    # Model files
+
+    def _download_dir(self, model):
+        return self.settings.models_dir / model.repo.replace("/", "--") / model.revision
+
+    def _download_paths(self, model):
+        directory = self._download_dir(model)
+        return {spec.role: str(directory / spec.path) for spec in model.files}
+
+    @staticmethod
+    def _complete(model, paths):
+        for spec in model.files:
+            path = Path(paths[spec.role])
+            if spec.role == "voices":
+                if not path.is_dir() or not any(path.glob("*.pt")):
+                    return False
+            elif not path.is_file() or path.stat().st_size != spec.size:
+                return False
+        return True
+
+    def _progress(self, model):
+        directory = self._download_dir(model)
+        done = 0
+        try:
+            for spec in model.files:
+                path = directory / spec.path
+                if spec.role == "voices":
+                    done += sum(item.stat().st_size for item in path.glob("*.pt")) if path.is_dir() else 0
+                elif path.is_file():
+                    done += path.stat().st_size
+            cache = directory / ".cache" / "huggingface" / "download"
+            if cache.is_dir():
+                done += sum(item.stat().st_size for item in cache.rglob("*.incomplete"))
+        except OSError:
+            pass
+        return min(1.0, done / model.size) if model.size else 0.0
+
+    def _model_state(self, model, location, downloaded, job):
+        if location:
+            missing = [path for path in location.values() if not Path(path).exists()]
+            return {"state": "missing" if missing else "specified", "paths": location, "missing": missing}
+        if job and job["state"] == "running":
+            return {"state": "downloading", "progress": self._progress(model)}
+        paths = self._download_paths(model)
+        if downloaded and self._complete(model, paths):
+            return {"state": "downloaded", "paths": paths}
+        if job and job["state"] == "failed":
+            return {"state": "failed", "message": job["message"]}
+        return {"state": "absent"}
+
+    def _model_states(self, db):
+        locations, downloaded = self.db.locations(db), self.db.downloaded(db)
+        with self.lock:
+            jobs = {key: {"state": value["state"], "message": value.get("message", "")}
+                    for key, value in self.downloads.items()}
+        return {model.id: self._model_state(model, locations.get(model.id), model.id in downloaded, jobs.get(model.id))
+                for model in MODELS.values()}
+
+    def _ready_paths(self, model, db):
+        state = self._model_state(model, self.db.locations(db).get(model.id), model.id in self.db.downloaded(db), None)
+        if state["state"] not in READY:
+            raise RunnerError(f"模型「{model.name}」还没有就绪。请先在「模型」准备。", "model_unavailable", 409)
+        return state["paths"]
+
+    def start_download(self, model_id):
+        model = self.model(model_id)
+        with self.db.connect() as db:
+            if model.id in self.db.locations(db):
+                raise RunnerError("这个模型正在使用指定文件。移除路径后才能下载。")
+        with self.lock:
+            job = self.downloads.get(model.id)
+            if job and job["state"] == "running":
+                return
+            directory = self._download_dir(model)
+            directory.mkdir(parents=True, exist_ok=True)
+            log = self.settings.root / f"download-{model.id}.log"
+            job = {"repo": model.repo, "revision": model.revision, "patterns": model.download_patterns(),
+                   "directory": str(directory)}
+            with log.open("w", encoding="utf-8") as output:
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "tts_faster_runner.download", json.dumps(job)],
+                    env=child_env(HF_HUB_DISABLE_PROGRESS_BARS="1"), stdin=subprocess.DEVNULL,
+                    stdout=output, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
+                )
+            self.downloads[model.id] = {"state": "running", "process": process}
+        threading.Thread(target=self._finish_download, args=(model, process, log), daemon=True).start()
+
+    def _finish_download(self, model, process, log):
+        code = process.wait()
+        with self.lock:
+            job = self.downloads.get(model.id)
+            if job is None or job.get("process") is not process:
+                return
+            if job["state"] == "cancelled":
+                del self.downloads[model.id]
+                return
+        result = None
+        if code != 0:
+            lines = [line.strip() for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+                     if line.strip()]
+            result = {"state": "failed", "message": "下载失败：" + (lines[-1] if lines else f"退出码 {code}")}
+        else:
+            paths = self._download_paths(model)
+            problems = [reason for spec in model.files if (reason := check(spec, paths[spec.role]))]
+            if problems:
+                result = {"state": "failed", "message": "下载的文件未通过校验：" + "；".join(problems)}
+            else:
+                with self.db.connect(write=True) as db:
+                    self.db.mark_downloaded(model.id, db)
+        with self.lock:
+            if result:
+                self.downloads[model.id] = result
+            else:
+                self.downloads.pop(model.id, None)
+
+    def cancel_download(self, model_id):
+        with self.lock:
+            job = self.downloads.get(model_id)
+            if not job or job["state"] != "running":
+                return
+            job["state"] = "cancelled"
+            process = job["process"]
+        process.terminate()
+
+    def _paths_in_use(self, db, exclude):
+        used = set()
+        for model_id, paths in self.db.locations(db).items():
+            used.update(paths.values())
+        for model_id in self.db.downloaded(db):
+            if model_id != exclude and model_id in MODELS:
+                used.update(self._download_paths(MODELS[model_id]).values())
+        return used
+
+    def delete_download(self, model_id):
+        model = self.model(model_id)
+        with self.db.connect(write=True) as db:
+            if model.id not in self.db.downloaded(db):
+                raise RunnerError("这个模型没有已下载的文件。", "not_found", 404)
+            self.db.forget_download(model.id, db)
+            keep = self._paths_in_use(db, model.id)
+        for spec in model.files:
+            path = Path(self._download_paths(model)[spec.role])
+            if str(path) in keep:
+                continue
+            if spec.role == "voices":
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+        with self.lock:
+            self.downloads.pop(model.id, None)
+
+    @staticmethod
+    def _absolute(value):
+        path = Path(value.strip().strip('"')).expanduser()
+        if not path.is_absolute():
+            raise RunnerError("请填写完整路径，例如 D:\\TTS\\Models。")
+        return path
+
+    def set_location(self, model_id, value):
+        model = self.model(model_id)
+        target = self._absolute(value)
+        if target.is_file():
+            directory, preferred = target.parent, target
+        elif target.is_dir():
+            directory, preferred = target, None
+        else:
+            raise RunnerError("找不到这个路径。")
+        paths, problems = locate(model, directory, preferred)
+        if problems:
+            raise RunnerError("这里没有这个模型可用的文件。" + "；".join(problems), "assets_unavailable")
+        with self.db.connect(write=True) as db:
+            self.db.set_location(model.id, paths, db)
+        with self.lock:
+            self.downloads.pop(model.id, None)
+        return paths
+
+    def remove_location(self, model_id):
+        self.model(model_id)
+        with self.db.connect(write=True) as db:
+            self.db.remove_location(model_id, db)
+
+    def scan(self, value):
+        root = self._absolute(value)
+        if not root.is_dir():
+            raise RunnerError("找不到这个目录。")
+        found = scan(root, MODELS.values())
+        with self.db.connect() as db:
+            states = self._model_states(db)
+        return [item | {"name": MODELS[item["model_id"]].name, "state": states[item["model_id"]]["state"]}
+                for item in found]
+
+    def apply_scan(self, value, model_ids):
+        root = self._absolute(value)
+        found = scan(root, [MODELS[key] for key in model_ids if key in MODELS])
+        with self.db.connect(write=True) as db:
+            for item in found:
+                self.db.set_location(item["model_id"], item["paths"], db)
+        return len(found)
+
+    # Voices
+
+    def _check_params(self, model, paths, values, db):
+        keys = {param.key for param in model.params}
+        extra = [key for key, value in values.items() if key not in keys and value not in (None, "", False)]
+        if extra:
+            raise RunnerError("这个模型不接受这些声音参数：" + "、".join(PARAM_LABELS.get(key, key) for key in extra))
+        result = {}
+        for param in model.params:
+            value = values.get(param.key)
+            if param.kind == "choice":
+                if value not in {option for option, _ in param.options}:
+                    raise RunnerError(f"请选择{param.label}。")
+            elif param.kind == "speaker":
+                speakers = {speaker["value"]: speaker for speaker in model.speakers(paths)}
+                if value not in speakers:
+                    raise RunnerError("请选择这个模型提供的内置音色。")
+                if speakers[value].get("language") not in (None, values.get("language")):
+                    raise RunnerError("所选音色与语言不一致。")
+            elif param.kind == "text":
+                value = str(value or "").strip()
+                if param.required and not value:
+                    raise RunnerError(f"请填写{param.label}。")
+            elif param.kind == "flag":
+                value = bool(value)
+            elif param.kind == "sample":
+                if not value:
+                    raise RunnerError("请从样本库选择参考音。")
+                sample = self.db.get("samples", value, db)
+                if not values.get("speaker_only") and not sample["transcript"].strip():
+                    raise RunnerError("这份参考音还没有逐字稿。请补写逐字稿，或选择「仅使用音色」。")
+                if not self._sample_path(value).is_file():
+                    raise RunnerError("参考音的音频文件已不在样本库目录中。")
+            result[param.key] = value
+        return result
+
+    def voice_save(self, data, key=None):
+        with self.db.connect(write=True) as db:
+            model = self.model(data["model_id"])
+            paths = self._ready_paths(model, db)
+            runtime = {"backend": data["runtime"].get("backend"), "device": data["runtime"].get("device") or ""}
+            if runtime["backend"] not in model.backends:
+                raise RunnerError("请选择这个模型支持的后端。")
+            if not valid_device(runtime["backend"], runtime["device"]):
+                raise RunnerError("请选择这个后端可用的设备。")
+            params = self._check_params(model, paths, data["params"], db)
+            record = {"name": data["name"], "model_id": model.id, "runtime": runtime,
+                      "sample_id": params.pop("sample_id", None), "params": params}
+            row = (self.db.update("voices", key, record, db) if key
+                   else self.db.add("voices", record, db, "voice_" + uuid.uuid4().hex))
+            return self._voice_view(row)
+
+    @staticmethod
+    def _voice_view(row):
+        params = dict(row["params"])
+        if row["sample_id"]:
+            params["sample_id"] = row["sample_id"]
+        return {key: value for key, value in row.items() if key != "sample_id"} | {"params": params}
+
+    def _voice_problem(self, voice, states, speakers, backends):
+        model = MODELS.get(voice["model_id"])
+        if model is None:
+            return "模型已不在清单中"
+        state = states[model.id]["state"]
+        if state not in READY:
+            return "模型文件失效" if state == "missing" else "模型未就绪"
+        backend = backends.get(voice["runtime"]["backend"], {})
+        label = BACKENDS[voice["runtime"]["backend"]].label
+        if backend.get("state") == "unavailable":
+            return f"{label} 不可用"
+        if backend.get("state") == "ready" and voice["runtime"]["device"] not in {d["id"] for d in backend["devices"]}:
+            return f"{label} 无法使用 {voice['runtime']['device']}"
+        sample_id = voice["params"].get("sample_id")
+        if sample_id and not self._sample_path(sample_id).is_file():
+            return "参考音文件缺失"
+        speaker = voice["params"].get("speaker")
+        if speaker and speaker not in speakers[model.id]:
+            return "内置音色文件缺失"
+        return None
+
+    # Samples
 
     def _sample_path(self, sample_id):
         return self.settings.samples_dir / f"{sample_id}.wav"
-
-    def state(self):
-        with self.db.connect() as db:
-            runtimes = [self._runtime(value["id"], db) for value in self.db.list("runtimes", db)]
-            result = {table: self.db.list(table, db) for table in ("samples", "recipes", "voices")}
-        with self.download_lock:
-            downloads = {key: value.copy() for key, value in self.downloads.items()}
-        return result | {"models": [model.to_view() for model in MODELS.values()],
-                         "runtimes": runtimes, "downloads": downloads}
-
-    def runtime_save(self, data, key=None):
-        model = self.model(data["model_id"])
-        try:
-            validate_device(model, data["device"])
-            directory = self._directory(data["directory"])
-            validate_assets(model, directory)
-        except (OSError, ValueError) as exc:
-            raise RunnerError(str(exc), "assets_unavailable") from exc
-        data = data | {"directory": str(directory.relative_to(self.settings.root)
-                                        if directory.is_relative_to(self.settings.root) else directory)}
-        with self.db.connect(write=True) as db:
-            runtime = self.db.update("runtimes", key, data, db) if key else self.db.add("runtimes", data, db)
-            if key:
-                for voice in db.execute("SELECT recipe_id FROM voices WHERE runtime_id=?", (key,)):
-                    self._resolve(runtime["id"], voice["recipe_id"], db)
-            return self._runtime(runtime["id"], db)
-
-    def start_download(self, model_id, device):
-        model = self.model(model_id)
-        try:
-            validate_device(model, device)
-        except ValueError as exc:
-            raise RunnerError(str(exc)) from exc
-        with self.download_lock:
-            current = self.downloads.get(model_id)
-            if current and current["status"] in ("queued", "running"):
-                return current.copy()
-            self.downloads[model_id] = {"status": "queued", "message": ""}
-        self.executor.submit(self._download, model, device)
-        return {"status": "queued"}
-
-    def _download(self, model, device):
-        from huggingface_hub import snapshot_download
-
-        with self.download_lock:
-            self.downloads[model.id] = {"status": "running", "message": ""}
-        try:
-            directory = self.settings.models_dir / model.repo.replace("/", "--") / model.revision
-            patterns = list(model.files)
-            if model.adapter == "kokoro":
-                patterns.append("voices/[abz][fm]_*.pt")
-            snapshot_download(model.repo, revision=model.revision, allow_patterns=patterns, local_dir=directory)
-            # A registered runtime is the readiness marker. Hub can resume partial files.
-            with self.db.connect() as db:
-                runtime = next((value for value in self.db.list("runtimes", db)
-                                if value["model_id"] == model.id and value["device"] == device
-                                and self._directory(value["directory"]) == directory), None)
-            if runtime is None:
-                runtime = self.runtime_save(
-                    {"name": f"{model.name} · {device}", "model_id": model.id,
-                     "directory": str(directory), "device": device}
-                )
-            result = {"status": "ready", "message": "", "runtime_id": runtime["id"]}
-        except Exception as exc:
-            result = {"status": "failed", "message": f"下载失败：{exc}"}
-        with self.download_lock:
-            self.downloads[model.id] = result
 
     def save_sample(self, content, metadata):
         if len(content) > MAX_SAMPLE_BYTES:
             raise RunnerError("请选择小于 12 MiB 的 WAV。", "sample_too_large", 413)
         try:
-            read_wav(content)
+            audio, rate = read_wav(content)
         except ValueError as exc:
             raise RunnerError(str(exc), "invalid_sample") from exc
         key = uuid.uuid4().hex
@@ -119,11 +390,11 @@ class Runner:
         try:
             with self.db.connect(write=True) as db:
                 path.write_bytes(content)
-                sample = self.db.add("samples", metadata, db, key)
+                return self.db.add("samples", metadata | {"duration": round(len(audio) / rate, 3), "sample_rate": rate},
+                                   db, key)
         except Exception:
             path.unlink(missing_ok=True)
             raise
-        return sample
 
     def sample(self, sample_id):
         with self.db.connect() as db:
@@ -133,153 +404,201 @@ class Runner:
             raise RunnerError("样本文件已移走。", "sample_not_found", 404)
         return path
 
+    def _sample_users(self, sample_id, db):
+        return [(row["name"], json.loads(row["params"]))
+                for row in db.execute("SELECT name, params FROM voices WHERE sample_id=?", (sample_id,))]
+
     def sample_update(self, sample_id, data):
         with self.db.connect(write=True) as db:
-            sample = self.db.update("samples", sample_id, data, db)
-            if not sample["transcript"].strip():
-                used = db.execute(
-                    "SELECT 1 FROM recipes WHERE sample_id=? AND speaker_only=0", (sample_id,)
-                ).fetchone()
-                if used:
-                    raise RunnerError("这份样本用于需要逐字稿的克隆配置，请保留参考文字。", "in_use", 409)
-            return sample
+            if not data["transcript"].strip():
+                needs = [name for name, params in self._sample_users(sample_id, db) if not params.get("speaker_only")]
+                if needs:
+                    raise RunnerError(f"语音「{needs[0]}」需要这份参考音的逐字稿，请保留逐字稿。", "in_use", 409)
+            return self.db.update("samples", sample_id, data, db)
 
-    def _validate_recipe(self, recipe, db):
-        kind = recipe["kind"]
-        language = recipe["language"]
-        models = [model for model in MODELS.values() if model.recipe_kind == kind]
-        if not models or not any(language in model.languages for model in models):
-            raise RunnerError("请选择该类语音配置支持的语言。")
-        if kind.endswith("-preset"):
-            if not SPEAKER_NAME.fullmatch(recipe["speaker"]):
-                raise RunnerError("请选择内置音色。")
-        elif recipe["speaker"]:
-            raise RunnerError("这种语音配置使用参考音或声音描述。")
-        if kind == "qwen-design" and not recipe["instructions"].strip():
-            raise RunnerError("请填写声音描述。")
-        if recipe["instructions"] and not any(model.instructions for model in models):
-            raise RunnerError("这种语音配置不接受声音描述。")
-        if kind == "qwen-clone":
-            if not recipe["sample_id"]:
-                raise RunnerError("请从样本库选择一条参考音。")
-            sample = self.db.get("samples", recipe["sample_id"], db)
-            if not recipe["speaker_only"] and not sample["transcript"].strip():
-                raise RunnerError("请先给参考音补齐逐字稿。")
-            path = self._sample_path(sample["id"])
+    def delete_sample(self, sample_id):
+        with self.db.connect(write=True) as db:
+            users = [name for name, _ in self._sample_users(sample_id, db)]
+            if users:
+                raise RunnerError("".join(f"「{name}」" for name in users) + "正在用这份样本作参考音。请先让这些语音改用其他样本。",
+                                  "in_use", 409)
+            self.db.delete("samples", sample_id, db)
+        self._sample_path(sample_id).unlink(missing_ok=True)
+
+    def delete_voice(self, voice_id):
+        with self.db.connect(write=True) as db:
+            self.db.delete("voices", voice_id, db)
+
+    # Synthesis
+
+    def _resolve(self, voice_id, db):
+        voice = self._voice_view(self.db.get("voices", voice_id, db))
+        model = MODELS.get(voice["model_id"])
+        if model is None:
+            raise RunnerError("这条语音的模型已不在清单中。", "model_unavailable", 409)
+        paths = self._ready_paths(model, db)
+        sample = None
+        if voice["params"].get("sample_id"):
+            row = self.db.get("samples", voice["params"]["sample_id"], db)
+            path = self._sample_path(row["id"])
             if not path.is_file():
-                raise RunnerError("参考音文件已移走。请在样本库中更换。")
-            return sample | {"path": str(path)}
-        if recipe["sample_id"] or recipe["speaker_only"]:
-            raise RunnerError("请选择参考音克隆配置后再使用样本。")
-        return None
+                raise RunnerError("参考音文件缺失。", "voice_unavailable", 409)
+            sample = {"id": row["id"], "name": row["name"], "path": str(path), "transcript": row["transcript"]}
+        runtime = {"model_id": model.id, **voice["runtime"], "paths": paths}
+        return voice, model, runtime, sample
 
-    def recipe_save(self, data, key=None):
-        with self.db.connect(write=True) as db:
-            self._validate_recipe(data, db)
-            result = self.db.update("recipes", key, data, db) if key else self.db.add("recipes", data, db)
-            if key:
-                for voice in db.execute("SELECT runtime_id FROM voices WHERE recipe_id=?", (key,)):
-                    self._resolve(voice["runtime_id"], key, db)
-            return result
+    def _render(self, model, runtime, params, sample, text, seed):
+        try:
+            segments = plan_text(text, model.segment_limit)
+        except ValueError as exc:
+            raise RunnerError(str(exc)) from exc
+        request = {"segments": segments, "seed": seed, "sample": sample,
+                   "params": {key: value for key, value in params.items() if key != "sample_id"}}
+        try:
+            return self.inference.synthesize(runtime, request)
+        except RunnerError as exc:
+            if exc.status >= 500:
+                self._error(str(exc))
+            raise
 
-    def _compatible(self, runtime, recipe, db):
-        model = self.model(runtime["model_id"])
-        if recipe["kind"] != model.recipe_kind or recipe["language"] not in model.languages:
-            raise RunnerError("语音配置和所选模型不匹配。", "voice_not_compatible")
-        if recipe["instructions"] and not model.instructions:
-            raise RunnerError("这个模型不支持声音描述。", "voice_not_compatible")
-        if recipe["speaker"]:
-            speakers = speakers_at(model, Path(runtime["directory"]), recipe["language"])
-            if recipe["speaker"] not in speakers:
-                raise RunnerError("所选音色在这个运行配置中不可用。", "voice_not_compatible")
-        return self._validate_recipe(recipe, db)
+    @staticmethod
+    def _summary(model, params, sample):
+        items = []
+        for param in model.params:
+            value = params.get(param.key)
+            if param.kind == "choice":
+                value = dict(param.options).get(value, value)
+            elif param.kind == "speaker":
+                value = dict(QWEN_SPEAKERS).get(value, value)
+            elif param.kind == "sample":
+                value = sample["name"] if sample else None
+            elif param.kind == "flag":
+                value = "是" if value else None
+            if value:
+                items.append([param.label, value])
+        return items
 
-    def _resolve(self, runtime_id, recipe_id, db):
-        runtime = self._runtime(runtime_id, db)
-        recipe = self.db.get("recipes", recipe_id, db)
-        return runtime, recipe, self._compatible(runtime, recipe, db)
-
-    def voice_save(self, data, key=None):
-        with self.db.connect(write=True) as db:
-            self._resolve(data["runtime_id"], data["recipe_id"], db)
-            if key:
-                return self.db.update("voices", key, data, db)
-            return self.db.add("voices", data, db, "voice_" + uuid.uuid4().hex)
-
-    def list_voices(self):
+    def generate(self, data):
         with self.db.connect() as db:
-            result = []
-            for voice in self.db.list("voices", db):
-                try:
-                    runtime, recipe, _ = self._resolve(voice["runtime_id"], voice["recipe_id"], db)
-                    spec = self.model(runtime["model_id"])
-                    validate_assets(spec, Path(runtime["directory"]))
-                except (RunnerError, OSError, ValueError):
-                    continue
-                result.append({"id": voice["id"], "name": voice["name"], "source": "profile",
-                               "language": recipe["language"], "model": runtime["model_id"],
-                               "engine": "kokoro" if spec.adapter == "kokoro" else "qwen"})
-        return result
+            voice, model, runtime, sample = self._resolve(data["voice_id"], db)
+        seed = secrets.randbelow(2**31 - 1)
+        started = time.perf_counter()
+        audio = self._render(model, runtime, voice["params"], sample, data["input"], seed)
+        seconds = time.perf_counter() - started
+        try:
+            content, _ = encode(audio, "wav")
+        except ValueError as exc:
+            raise RunnerError(str(exc), "generation_failed", 502) from exc
+        duration = len(audio) / RATE
+        key = uuid.uuid4().hex
+        (self.settings.generations_dir / f"{key}.wav").write_bytes(content)
+        record = {
+            "id": key, "voice_id": voice["id"], "voice_name": voice["name"],
+            "model_id": model.id, "model_name": model.name, "runtime": dict(voice["runtime"]),
+            "params": dict(voice["params"]), "summary": self._summary(model, voice["params"], sample),
+            "seed": seed, "text": data["input"], "duration": round(duration, 3), "seconds": round(seconds, 3),
+            "rtf": round(seconds / duration, 3) if duration else None, "created_at": now(),
+        }
+        with self.lock:
+            self.generations[key] = record
+            while len(self.generations) > GENERATION_LIMIT:
+                old, _ = self.generations.popitem(last=False)
+                (self.settings.generations_dir / f"{old}.wav").unlink(missing_ok=True)
+        return record
 
-    def list_models(self):
-        with self.db.connect() as db:
-            models = {value["model_id"] for value in self.db.list("runtimes", db)}
-        return [{"id": model_id, "object": "model", "owned_by": "local", "created": 0}
-                for model_id in sorted(models | ({"tts-1"} if models else set()))]
+    def _generation(self, key):
+        with self.lock:
+            record = self.generations.get(key)
+        path = self.settings.generations_dir / f"{key}.wav"
+        if record is None or not path.is_file():
+            raise RunnerError("这条生成结果已清除。", "not_found", 404)
+        return record, path
 
-    def delete(self, table, key):
-        with self.db.connect(write=True) as db:
-            self.db.delete(table, key, db)
-        if table == "samples":
-            self._sample_path(key).unlink(missing_ok=True)
+    def generation_audio(self, key):
+        return self._generation(key)[1]
+
+    def discard_generation(self, key):
+        with self.lock:
+            self.generations.pop(key, None)
+        (self.settings.generations_dir / f"{key}.wav").unlink(missing_ok=True)
+
+    def save_generation(self, key, data):
+        record, path = self._generation(key)
+        origin = {name: value for name, value in record.items() if name not in ("id", "created_at")}
+        return self.save_sample(path.read_bytes(), data | {"source": "generated", "origin": origin})
 
     def speech(self, data):
         voice_id = data["voice"] if isinstance(data["voice"], str) else data["voice"]["id"]
         with self.db.connect() as db:
-            voice = self.db.get("voices", voice_id, db)
-            runtime, recipe, sample = self._resolve(voice["runtime_id"], voice["recipe_id"], db)
-        if data["model"] not in ("tts-1", runtime["model_id"]):
-            raise RunnerError("指定模型与这条语音的绑定不一致。", "model_mismatch")
+            voice, model, runtime, sample = self._resolve(voice_id, db)
+        if data["model"] not in ("tts-1", model.id):
+            raise RunnerError("指定模型与这条语音的模型不一致。", "model_mismatch")
+        params = dict(voice["params"])
         if data["instructions"]:
-            if data["model"] == "tts-1" or not self.model(runtime["model_id"]).instructions:
-                raise RunnerError("此模型请求不支持 instructions。请在语音配置中设置。", "unsupported_parameter")
-            recipe = recipe | {"instructions": data["instructions"]}
-        return self._render(runtime, recipe, sample, data["input"], data["response_format"], data["speed"])[:2]
-
-    def preview(self, data):
-        with self.db.connect() as db:
-            if data["voice_id"]:
-                voice = self.db.get("voices", data["voice_id"], db)
-                runtime, recipe, sample = self._resolve(voice["runtime_id"], voice["recipe_id"], db)
-            else:
-                runtime = self._runtime(data["runtime_id"], db)
-                recipe = (self.db.get("recipes", data["recipe_id"], db)
-                          if data["recipe_id"] else data["recipe"])
-                sample = self._compatible(runtime, recipe, db)
-        started = time.perf_counter()
-        encoded, _, segments, duration = self._render(runtime, recipe, sample, data["input"], "wav", 1.0)
-        sample = self.save_sample(encoded, {
-            "name": data["name"], "language": recipe["language"], "transcript": data["input"],
-            "source": f"generated:{runtime['model_id']}",
-        })
-        return {"sample": sample, "segments": segments, "rtf": (time.perf_counter() - started) / duration}
-
-    def _render(self, runtime, recipe, sample, text, fmt, speed):
-        limit = 155 if runtime["adapter"] == "kokoro" else 270
+            if data["model"] == "tts-1" or not model.param("instructions"):
+                raise RunnerError("此模型请求不支持 instructions。请在语音中设置声音描述。", "unsupported_parameter")
+            params["instructions"] = data["instructions"]
+        audio = self._render(model, runtime, params, sample, data["input"], secrets.randbelow(2**31 - 1))
         try:
-            segments = plan_text(text, limit)
-            validate_assets(self.model(runtime["model_id"]), Path(runtime["directory"]))
-        except (ValueError, OSError) as exc:
-            raise RunnerError(str(exc)) from exc
-        samples = self.inference.synthesize(runtime, {
-            "segments": segments, "recipe": recipe, "sample": sample, "seed": -1,
-        })
-        try:
-            content, mime = encode(samples, fmt, speed)
+            return encode(audio, data["response_format"], data["speed"])
         except ValueError as exc:
             raise RunnerError(str(exc), "generation_failed", 502) from exc
-        return content, mime, segments, len(samples) / RATE
+
+    # Views
+
+    def _logs(self):
+        return [{"name": path.name, "size": path.stat().st_size} for path in sorted(self.settings.root.glob("*.log"))]
+
+    def log_tail(self, name, lines=300):
+        if name not in {item["name"] for item in self._logs()}:
+            raise RunnerError("没有这个日志。", "not_found", 404)
+        content = (self.settings.root / name).read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(content[-lines:])
+
+    def state(self):
+        with self.db.connect() as db:
+            states = self._model_states(db)
+            voices = [self._voice_view(row) for row in self.db.list("voices", db)]
+            samples = self.db.list("samples", db)
+        speakers = {model.id: model.speakers(states[model.id]["paths"] if states[model.id]["state"] in READY else None)
+                    for model in MODELS.values()}
+        with self.lock:
+            backends = {key: dict(value) | {"label": BACKENDS[key].label} for key, value in self.backends.items()}
+            generations = list(reversed(self.generations.values()))
+            errors = list(self.errors)
+        values = {key: {speaker["value"] for speaker in items} for key, items in speakers.items()}
+        loaded = getattr(self.inference, "loaded", dict)()
+        return {
+            "models": [model.view() | {"status": states[model.id], "speakers": speakers[model.id]}
+                       for model in MODELS.values()],
+            "voices": [voice | {"problem": self._voice_problem(voice, states, values, backends)} for voice in voices],
+            "samples": samples, "generations": generations, "backends": backends,
+            "loaded": loaded, "errors": errors, "logs": self._logs(),
+        }
+
+    def list_voices(self):
+        result = []
+        for voice in self.state()["voices"]:
+            if voice["problem"]:
+                continue
+            language = voice["params"].get("language")
+            param = MODELS[voice["model_id"]].param("language")
+            result.append({"id": voice["id"], "name": voice["name"], "model": voice["model_id"], "language": language,
+                           "language_name": dict(param.options).get(language, language) if param else None})
+        return result
+
+    def list_models(self):
+        with self.db.connect() as db:
+            states = self._model_states(db)
+        ready = sorted(key for key, value in states.items() if value["state"] in READY)
+        return [{"id": key, "object": "model", "owned_by": "local", "created": 0}
+                for key in ready + (["tts-1"] if ready else [])]
 
     def close(self):
-        self.executor.shutdown(wait=False, cancel_futures=True)
+        with self.lock:
+            jobs = [job for job in self.downloads.values() if job["state"] == "running"]
+            for job in jobs:
+                job["state"] = "cancelled"
+        for job in jobs:
+            job["process"].terminate()
         self.inference.close()

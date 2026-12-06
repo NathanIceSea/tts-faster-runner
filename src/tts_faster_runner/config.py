@@ -42,6 +42,10 @@ class Settings:
     def samples_dir(self):
         return self.root / "samples"
 
+    @property
+    def generations_dir(self):
+        return self.root / "generations"
+
     def prepare(self):
-        for path in (self.root, self.models_dir, self.samples_dir):
+        for path in (self.root, self.models_dir, self.samples_dir, self.generations_dir):
             path.mkdir(parents=True, exist_ok=True)

@@ -2,7 +2,7 @@
 
 TTS Faster Runner 把本机的 Qwen3-TTS 和 Kokoro 模型做成可以在网页上调试、试听，并由插件按 ID 调用的语音。一条语音由模型、运行环境和声音参数组成，保存后立即可用。
 
-Qwen3-TTS 通过 qwentts.cpp 原生 CUDA 后端运行 GGUF 权重，面向 RTX 20 系列。Kokoro 用官方 PyTorch 权重和 Misaki 分词，适合在 CPU 上运行，也可以使用 CUDA。程序只加载语音实际用到的模型。
+Qwen3-TTS 由推理后端 qwentts.cpp 运行 GGUF 权重，运行框架是随它安装的 GGML CUDA 版，面向 RTX 20 系列。Kokoro 由推理后端 kokoro 在 PyTorch 上运行官方权重，用 misaki 分词，适合在 CPU 上运行，也可以使用 CUDA。程序只加载语音实际用到的模型。
 
 ## 安装和运行
 
@@ -18,7 +18,7 @@ tts-faster-runner serve --open
 
 只使用 Qwen3-TTS 时，安装 `".[qwen-cuda]"`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。将已构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.0-py3-none-any.whl[qwen-cuda,kokoro]"`。也可以通过 `python -m tts_faster_runner serve` 启动。
 
-程序只检测运行环境，不负责安装。Qwen3-TTS 需要能运行 CUDA 12 后端的 NVIDIA 驱动。Kokoro 默认在 CPU 运行，要在显卡上运行，先按 PyTorch 的安装说明为对应的 Python 安装 CUDA 版 PyTorch。「状态」页列出每个后端能否使用、检测到哪些设备，以及缺少的组件。服务启动时会打印管理地址，默认是 `http://127.0.0.1:17800`。[`realtimetts-qwen-native`](https://pypi.org/project/realtimetts-qwen-native/) · [PyTorch 安装说明](https://pytorch.org/get-started/locally/)
+程序只检测运行环境，不负责安装。「运行环境」页分推理后端、运行框架、依赖库和设备显示检测结果，缺少的组件旁给出可以复制的 PowerShell 命令。Qwen3-TTS 需要支持 CUDA 12 的 NVIDIA 驱动。Kokoro 默认在 CPU 运行，要在显卡上运行，先按 PyTorch 的安装说明为对应的 Python 安装 CUDA 版 PyTorch。缺少某个语言需要的依赖库时，只有这个语言不可选，例如没有 spaCy 英语模型时，Kokoro 的美式英语和英式英语不可选。服务启动时会打印管理地址，默认是 `http://127.0.0.1:17800`。[`realtimetts-qwen-native`](https://pypi.org/project/realtimetts-qwen-native/) · [PyTorch 安装说明](https://pytorch.org/get-started/locally/)
 
 ## 制作语音
 
@@ -26,24 +26,25 @@ tts-faster-runner serve --open
 
 - 在「模型」准备模型。可以直接下载，也可以在模型条目上指定已有的文件。已有的本地权重较多时，用「批量识别本地目录」一次认出并使用它们。
 - 在「语音」新建语音。选模型后，表单只显示这个模型接受的参数。内置音色和声音描述不需要样本，可以直接保存。
-- 在「试听与生成」选择语音、输入文字并生成。结果先临时保留，满意的点「保存为样本」，未保存的结果在服务重启后清除。
-- 在「样本库」挑一份样本，选「用它创建克隆语音」，再到语音表单补全参数。样本也可以录制或上传。
+- 在「试听与生成」调声音。左边是语音表单里的模型、运行环境和声音参数，在顶部选一条语音或「自定义」，点「导入」后开始调，改完直接生成，不影响已保存的语音；右边列出每次的结果和当时用的参数，适合反复调 VoiceDesign 的声音描述再对比。调满意了点「另存为新语音」，这时再起名字。已有语音要改，到「语音」里编辑。
+- 结果先临时保留，满意的点「保存为样本」，未保存的结果在服务重启后清除。点「载入配置」可以回到某次结果用的参数。
+- 在「样本库」挑一份样本，选「用于克隆」，程序会在「试听与生成」里用支持克隆的模型填好参考音，试听满意后另存为语音。样本也可以录制或上传。
 - 语音保存后即可复制 ID，交给插件调用。
 
 声音描述适合“先设计、再克隆”。同一段描述每次生成的音色都有差异，用 VoiceDesign 多生成几次，挑一条存为样本，再用 Base 克隆，就得到音色固定的语音。克隆时默认结合逐字稿模仿发音和节奏，只想提取音色时选「仅使用音色」。
 
-样本库接受 8 至 96 kHz、16 位 PCM WAV，单声道和双声道均可。单份样本应为 0.25 至 120 秒，大小上限 12 MiB。样本可以写备注，记下语言、录制条件或用途。生成的样本会记下生成它的语音、模型、运行环境、声音参数和种子。
+样本库接受 8 至 96 kHz、16 位 PCM WAV，单声道和双声道均可。单份样本应为 0.25 至 120 秒，大小上限 12 MiB。样本可以写备注，记下语言、录制条件或用途。生成的样本会记下生成时的模型、运行环境、声音参数和种子，不记录来自哪条语音；凭这份配置，可以在「样本库」把它另存为新语音。
 
 ## 模型
 
 每个模型对应一份确定的权重：检查点、格式和量化任一项不同就是不同的模型。由同一检查点派生的模型属于同一个模型族，「模型」页按模型族分组。
 
-| 模型族 | 模型 | 声音参数 | 后端与设备 |
+| 模型族 | 模型 | 声音参数 | 推理后端与设备 |
 | --- | --- | --- | --- |
 | Qwen3-TTS 0.6B、1.7B Base | GGUF Q8_0、GGUF Q4_K_M | 参考音克隆，可选仅使用音色 | qwentts.cpp，CUDA 显卡 |
 | Qwen3-TTS 0.6B、1.7B CustomVoice | GGUF Q8_0、GGUF Q4_K_M | 内置音色，1.7B 可加声音描述 | qwentts.cpp，CUDA 显卡 |
 | Qwen3-TTS 1.7B VoiceDesign | GGUF Q8_0、GGUF Q4_K_M | 声音描述 | qwentts.cpp，CUDA 显卡 |
-| Kokoro v1.0、v1.1-zh | PyTorch FP32 | 普通话、美式英语、英式英语的内置音色 | PyTorch，CPU 或 CUDA 显卡 |
+| Kokoro v1.0、v1.1-zh | PyTorch FP32 | 普通话、美式英语、英式英语的内置音色 | kokoro（PyTorch），CPU 或 CUDA 显卡 |
 
 Qwen3-TTS 的语言是汉语、英语、日语、韩语、德语、法语、俄语、葡萄牙语、西班牙语和意大利语。同一量化的 Qwen3-TTS 模型共用一份 12Hz tokenizer，下载时已有就复用，删除某个模型时保留其他模型仍要用的文件。Kokoro 的可用音色取决于权重包里实际带有的音色文件。下载使用模型清单中固定的仓库修订版本。
 
@@ -81,7 +82,7 @@ Invoke-WebRequest -Method Post -Uri http://127.0.0.1:17800/v1/audio/speech `
 tts-faster-runner serve --data-dir "D:\TTS\Runner" --open
 ```
 
-数据库、样本和临时生成结果放在数据目录中。权重默认下载到 `models/`，也可以在数据目录创建 `server.toml` 单独设置。指定已有文件时，服务只记录位置，文件仍由你管理。迁移前停服务，再复制整个数据目录；指定文件的模型在新位置要重新指定路径。
+数据库、样本、临时生成结果和日志放在数据目录中。推理进程的日志按设备记录，超过 1 MiB 时转存为同名的 `.1` 文件，只保留最近一份旧日志。下载成功后不留日志，失败的下载日志可以在「状态」页查看和删除。权重默认下载到 `models/`，也可以在数据目录创建 `server.toml` 单独设置。指定已有文件时，服务只记录位置，文件仍由你管理。迁移前停服务，再复制整个数据目录；指定文件的模型在新位置要重新指定路径。
 
 ```toml
 models_dir = 'D:\TTS\Models'
@@ -91,10 +92,10 @@ port = 17800
 
 [runtime_python]
 qwentts = 'D:\TTS\QwenRuntime\Scripts\python.exe'
-pytorch = 'D:\TTS\KokoroRuntime\Scripts\python.exe'
+kokoro = 'D:\TTS\KokoroRuntime\Scripts\python.exe'
 ```
 
-`runtime_python` 可省略，按后端指定独立的 Python 环境。指定后，检测和推理都在那个环境中进行，需要在其中安装对应后端以及 NumPy、SciPy。同一设备一次保留一个已加载的模型，换模型时重新加载，所以常用的两条语音最好分在不同设备上，例如 Kokoro 用 CPU、Qwen3-TTS 用显卡。RTF 是本次服务端耗时除以音频时长，低于 1 代表生成比播放快。首次使用一条语音时，耗时包含模型加载。
+`runtime_python` 可省略，按推理后端指定独立的 Python 环境，键名是 `qwentts` 和 `kokoro`。指定后，推理后端的运行框架和依赖库都在那个环境中检测，推理也在那里进行，需要在其中安装推理后端及其依赖库。同一设备一次保留一个已加载的模型，换模型时重新加载，所以常用的两条语音最好分在不同设备上，例如 Kokoro 用 CPU、Qwen3-TTS 用显卡。RTF 是本次服务端耗时除以音频时长，低于 1 代表生成比播放快。首次使用一条语音时，耗时包含模型加载。
 
 ## 开发
 

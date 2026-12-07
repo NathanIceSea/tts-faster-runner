@@ -1,3 +1,4 @@
+import mimetypes
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -55,7 +56,9 @@ class SampleMetadata(Body):
 
 
 class Generate(Body):
-    voice_id: Key
+    model_id: Key
+    runtime: Runtime
+    params: dict[str, Any]
     input: Text
 
 
@@ -207,7 +210,20 @@ def admin_api(runner):
     def log(name: str):
         return runner.log_tail(name)
 
+    @routes.delete("/logs/{name}", status_code=204)
+    def delete_log(name: str):
+        runner.delete_log(name)
+
     return routes
+
+
+class Page(StaticFiles):
+    """The admin page's files, revalidated on every load so an updated page never mixes with cached modules."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def create_app(runner, *, admin=False):
@@ -230,5 +246,7 @@ def create_app(runner, *, admin=False):
         return await call_next(request)
 
     app.include_router(admin_api(runner))
-    app.mount("/", StaticFiles(directory=Path(__file__).resolve().parent / "web", html=True))
+    # Module scripts need a JavaScript type; some Windows registries map .js to text/plain.
+    mimetypes.add_type("text/javascript", ".js")
+    app.mount("/", Page(directory=Path(__file__).resolve().parent / "web", html=True))
     return app

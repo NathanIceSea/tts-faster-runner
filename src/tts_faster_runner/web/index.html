@@ -4,29 +4,45 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TTS Faster Runner</title>
+  <script>
+    // Apply the chosen theme before the first paint; js/main.js keeps it in step afterwards.
+    {
+      const choice = localStorage.getItem('tts-theme');
+      const dark = choice === 'dark' || (choice !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    }
+  </script>
   <link rel="stylesheet" href="/style.css">
-  <script src="/app.js" defer></script>
+  <script type="module" src="/js/main.js"></script>
 </head>
 <body>
   <aside class="sidebar">
-    <a class="brand" href="#voices"><span class="brand-mark" aria-hidden="true">◖◦</span><span>TTS Faster<br>Runner</span></a>
-    <nav aria-label="管理界面">
-      <a href="#voices" data-page="voices"><span aria-hidden="true">◉</span> 语音</a>
-      <a href="#studio" data-page="studio"><span aria-hidden="true">▷</span> 试听与生成</a>
-      <a href="#samples" data-page="samples"><span aria-hidden="true">▧</span> 样本库</a>
-      <a href="#models" data-page="models"><span aria-hidden="true">▤</span> 模型</a>
-      <a href="#status" data-page="status"><span aria-hidden="true">◎</span> 状态</a>
-    </nav>
-    <div class="connection"><span id="status-dot"></span><span id="connection">正在连接</span></div>
+    <a class="brand" href="#voices">
+      <span class="brand-mark" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M5 10v4M9 6v12M13 9v6M17 4v16M21 10v4"/></svg></span>
+      <span>TTS Faster Runner</span>
+    </a>
+    <nav id="nav" aria-label="管理界面"></nav>
+    <div class="sidebar-foot">
+      <p class="connection"><span class="dot" aria-hidden="true"></span><span id="connection">正在连接</span></p>
+      <div class="theme" id="theme" role="group" aria-label="主题"></div>
+    </div>
   </aside>
   <main id="page" tabindex="-1"></main>
   <div id="notice" role="status" aria-live="polite" hidden></div>
   <dialog id="dialog" aria-labelledby="dialog-title">
-    <div class="dialog-header"><h2 id="dialog-title"></h2><button id="close-dialog" type="button" class="icon" aria-label="关闭">×</button></div>
-    <form id="form">
-      <div id="fields"></div>
-      <p class="error" id="form-error" role="alert" hidden></p>
-      <footer><button id="cancel" type="button">取消</button><button id="save" type="submit" class="primary">保存</button></footer>
+    <form id="dialog-form">
+      <header class="dialog-head">
+        <h2 id="dialog-title"></h2>
+        <button type="button" id="dialog-close" class="button quiet icon-only" aria-label="关闭">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <div class="dialog-body" id="dialog-body"></div>
+      <p class="error dialog-error" id="dialog-error" role="alert" hidden></p>
+      <footer class="dialog-foot">
+        <button type="button" id="dialog-cancel" class="button">取消</button>
+        <button type="submit" id="dialog-submit" class="button primary">保存</button>
+      </footer>
     </form>
   </dialog>
 </body>

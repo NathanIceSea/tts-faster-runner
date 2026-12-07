@@ -23,6 +23,20 @@ QWEN_FILE_SIZES = {
     "qwen-tokenizer-12hz-Q8_0.gguf": 291150624, "qwen-tokenizer-12hz-Q4_K_M.gguf": 254974752,
 }
 KOKORO_LANGUAGES = (("z", "普通话"), ("a", "美式英语"), ("b", "英式英语"))
+# Default preview text for each language value, so a voice can be heard before anything is typed.
+CHINESE_SAMPLE = "清晨六点，山谷里响起了钟声。雾气慢慢散开，远处的村庄露出了屋顶。"
+ENGLISH_SAMPLE = "At six in the morning, a bell rang across the valley, and the mist slowly lifted from the village."
+SAMPLE_TEXTS = {
+    "Chinese": CHINESE_SAMPLE, "z": CHINESE_SAMPLE, "English": ENGLISH_SAMPLE, "a": ENGLISH_SAMPLE, "b": ENGLISH_SAMPLE,
+    "Japanese": "朝六時、谷に鐘の音が響き、霧がゆっくりと晴れて、遠くの村の屋根が見えてきた。",
+    "Korean": "아침 여섯 시, 골짜기에 종소리가 울려 퍼지고 안개가 천천히 걷히며 먼 마을의 지붕이 드러났다.",
+    "German": "Um sechs Uhr morgens hallte eine Glocke durch das Tal, und der Nebel gab langsam die Dächer des Dorfes frei.",
+    "French": "À six heures du matin, une cloche résonna dans la vallée, et la brume découvrit lentement les toits du village.",
+    "Russian": "В шесть утра над долиной разнёсся звон колокола, и туман медленно открыл крыши далёкой деревни.",
+    "Portuguese": "Às seis da manhã, um sino ecoou pelo vale, e a névoa revelou aos poucos os telhados da aldeia.",
+    "Spanish": "A las seis de la mañana, una campana resonó en el valle y la niebla dejó ver poco a poco los tejados del pueblo.",
+    "Italian": "Alle sei del mattino una campana risuonò nella valle, e la nebbia scoprì lentamente i tetti del villaggio.",
+}
 # Kokoro voice files start with a language letter and a gender letter.
 KOKORO_VOICE_LANGUAGE = {"af": "a", "am": "a", "bf": "b", "bm": "b", "zf": "z", "zm": "z"}
 KOKORO_VOICE_PATTERN = "voices/[abz][fm]_*.pt"
@@ -31,20 +45,57 @@ SPEAKER_NAME = re.compile(r"[a-z0-9_]+\Z")
 
 
 @dataclass(frozen=True)
-class Backend:
+class Framework:
+    """General compute layer an inference backend runs on. It decides which devices are usable."""
     id: str
     label: str
     devices: tuple[str, ...]
+    # Shown beside graphics cards this framework cannot use.
+    unusable_help: str = ""
 
 
+@dataclass(frozen=True)
+class Library:
+    """Something a backend imports besides its framework. Empty languages means the backend needs it."""
+    id: str
+    label: str
+    modules: tuple[str, ...]
+    install: str
+    languages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Backend:
+    """The code that turns one weight format and its voice parameters into audio."""
+    id: str
+    label: str
+    framework: str
+    package: str
+    module: str
+    install: str
+    libraries: tuple[Library, ...]
+
+
+FRAMEWORKS = {
+    "ggml": Framework("ggml", "GGML", ("cuda",)),
+    "pytorch": Framework("pytorch", "PyTorch", ("cpu", "cuda"), "需要安装 CUDA 版 PyTorch"),
+}
+NUMPY = Library("numpy", "NumPy", ("numpy",), "pip install numpy")
+SCIPY = Library("scipy", "SciPy", ("scipy",), "pip install scipy")
+MISAKI = Library("misaki", "misaki", ("misaki",), 'pip install "misaki==0.9.4"')
+MISAKI_ZH = Library("misaki-zh", "misaki 中文依赖", ("jieba", "pypinyin", "cn2an"), 'pip install "misaki[zh]==0.9.4"', ("z",))
+MISAKI_EN = Library("misaki-en", "misaki 英语依赖", ("spacy", "num2words"), 'pip install "misaki[en]==0.9.4"', ("a", "b"))
+SPACY_EN = Library("en-core-web-sm", "spaCy 英语模型", ("en_core_web_sm",), "spacy download en_core_web_sm", ("a", "b"))
 BACKENDS = {
-    "qwentts": Backend("qwentts", "qwentts.cpp", ("cuda",)),
-    "pytorch": Backend("pytorch", "PyTorch", ("cpu", "cuda")),
+    "qwentts": Backend("qwentts", "qwentts.cpp", "ggml", "realtimetts-qwen-native", "qwentts_cpp",
+                       'pip install "realtimetts-qwen-native[cuda12]==0.2.3"', (NUMPY, SCIPY)),
+    "kokoro": Backend("kokoro", "kokoro", "pytorch", "kokoro", "kokoro", 'pip install "kokoro==0.9.4"',
+                      (MISAKI, MISAKI_ZH, MISAKI_EN, SPACY_EN, NUMPY, SCIPY)),
 }
 
 
 def valid_device(backend, device):
-    kinds = BACKENDS[backend].devices
+    kinds = FRAMEWORKS[BACKENDS[backend].framework].devices
     return (device == "cpu" and "cpu" in kinds) or ("cuda" in kinds and bool(CUDA_DEVICE.fullmatch(device or "")))
 
 
@@ -119,7 +170,10 @@ class Model:
         return result
 
     def view(self):
+        language = self.param("language")
+        samples = {value: SAMPLE_TEXTS[value] for value, _ in (language.options if language else ()) if value in SAMPLE_TEXTS}
         return {
+            "sample_texts": samples,
             "id": self.id, "name": self.name, "family": self.family.id, "family_name": self.family.name,
             "variant": self.variant, "format": self.format, "quantization": self.quantization,
             "size": self.size, "backends": list(self.backends),
@@ -178,7 +232,7 @@ def kokoro_model(version, repo, revision, weight, size, sha256, config_size, voi
         FileSpec("voices", "voices", voices_size),
     )
     return Model(f"kokoro-{version}-pytorch-fp32", family, "PyTorch FP32", "pytorch", "FP32", repo, revision,
-                 files, ("pytorch",), (language(KOKORO_LANGUAGES), SPEAKER), "kokoro", 155)
+                 files, ("kokoro",), (language(KOKORO_LANGUAGES), SPEAKER), "kokoro", 155)
 
 
 MODELS = {model.id: model for model in (

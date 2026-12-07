@@ -30,22 +30,72 @@ def runtime_key(runtime):
     return (runtime["model_id"], runtime["backend"], runtime["device"], tuple(sorted(runtime["paths"].items())))
 
 
+class RollingLog:
+    """Append to a log and move it to <name>.1 once it reaches the limit, so each log stays bounded."""
+
+    def __init__(self, path, limit=1 << 20):
+        self.path, self.limit = Path(path), limit
+        self.lock = threading.Lock()
+        self.stream = self._open()
+
+    def _open(self):
+        # The worker's own line endings are kept as they are.
+        return self.path.open("a", encoding="utf-8", newline="")
+
+    def write(self, text):
+        with self.lock:
+            if self.stream is None:
+                return
+            self.stream.write(text)
+            self.stream.flush()
+            if self.stream.tell() < self.limit:
+                return
+            self.stream.close()
+            try:
+                os.replace(self.path, self.path.with_name(self.path.name + ".1"))
+            except OSError:
+                pass  # Someone is reading it; roll on the next write instead.
+            self.stream = self._open()
+
+    def close(self):
+        with self.lock:
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
+
+
+def _pump(stream, log):
+    try:
+        for line in iter(stream.readline, b""):
+            log.write(line.decode("utf-8", "replace"))
+    finally:
+        stream.close()
+        log.close()
+
+
 class Worker:
     def __init__(self, executable, runtime, log_path):
         self.process = None
         self.socket = None
+        self.pump = None
+        self.log = None
         self.key = runtime_key(runtime)
         self.model_id = runtime["model_id"]
+        self.backend = runtime["backend"]
         token = secrets.token_hex(32)
         with socket.create_server(("127.0.0.1", 0)) as listener:
             listener.settimeout(0.3)
             try:
-                with log_path.open("w", encoding="utf-8") as output:
-                    self.process = subprocess.Popen(
-                        [executable, "-m", "tts_faster_runner.worker", str(listener.getsockname()[1])],
-                        env=child_env(TTS_RUNNER_WORKER_TOKEN=token), stdin=subprocess.DEVNULL,
-                        stdout=output, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
-                    )
+                self.log = RollingLog(log_path)
+                self.log.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} {runtime['model_id']} · "
+                               f"{runtime['backend']} · {runtime['device']} ===\n")
+                self.process = subprocess.Popen(
+                    [executable, "-m", "tts_faster_runner.worker", str(listener.getsockname()[1])],
+                    env=child_env(TTS_RUNNER_WORKER_TOKEN=token, PYTHONUNBUFFERED="1"), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
+                )
+                self.pump = threading.Thread(target=_pump, args=(self.process.stdout, self.log), daemon=True)
+                self.pump.start()
                 deadline = time.monotonic() + 25
                 while time.monotonic() < deadline and self.process.poll() is None:
                     try:
@@ -84,6 +134,13 @@ class Worker:
                     self.process.terminate()
                     self.process.wait(timeout=5)
             self.process = None
+        if self.pump:
+            # Let the last lines reach the log before another worker appends to it.
+            self.pump.join(timeout=2)
+            self.pump = None
+        if self.log:
+            self.log.close()
+            self.log = None
 
 
 @dataclass
@@ -102,7 +159,8 @@ class Inference:
 
     def loaded(self):
         with self.slots_lock:
-            return {device: slot.worker.model_id for device, slot in self.slots.items() if slot.worker}
+            return {device: {"model_id": slot.worker.model_id, "backend": slot.worker.backend}
+                    for device, slot in self.slots.items() if slot.worker}
 
     def synthesize(self, runtime, request):
         device = runtime["device"]

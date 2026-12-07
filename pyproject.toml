@@ -31,7 +31,7 @@ tts-faster-runner = "tts_faster_runner.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-tts_faster_runner = ["web/*.html", "web/*.css", "web/*.js"]
+tts_faster_runner = ["web/*.html", "web/*.css", "web/js/*.js", "web/js/pages/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -9,8 +9,9 @@ import pytest
 from tts_faster_runner import service
 from tts_faster_runner.api import create_app
 from tts_faster_runner.audio import RATE, pcm16, wav_bytes
-from tts_faster_runner.catalog import FileSpec, MODELS, Model
+from tts_faster_runner.catalog import BACKENDS, FileSpec, MODELS, Model
 from tts_faster_runner.config import Settings
+from tts_faster_runner.inference import RollingLog
 from tts_faster_runner.service import Runner
 from tts_faster_runner.text import plan_text
 
@@ -38,7 +39,13 @@ class StubAudio:
 
 def probe(backend):
     devices = [{"id": "cuda:0", "name": "GPU"}] if backend == "qwentts" else [{"id": "cpu", "name": "CPU"}]
-    return {"state": "ready", "version": "test", "devices": devices, "notes": []}
+    return {"python": "python", "backend": {"state": "ready", "version": "test", "installed": True},
+            "framework": {"state": "ready", "version": "1", "build": "test", "devices": devices},
+            "libraries": [{"state": "ready"} for _ in BACKENDS[backend].libraries]}
+
+
+def hardware():
+    return {"cpu": {"name": "CPU", "threads": 8}, "gpus": [], "driver": None, "cuda": None}
 
 
 def gguf(path, metadata):
@@ -66,7 +73,7 @@ def qwen_files(directory, model_id):
 @pytest.fixture
 def server(tmp_path):
     inference = StubAudio()
-    runner = Runner(Settings.read(tmp_path / "data"), inference, probe)
+    runner = Runner(Settings.read(tmp_path / "data"), inference, probe, hardware)
     runner.detect(wait=True)
     try:
         yield TestClient(create_app(runner, admin=True), base_url="http://127.0.0.1:17800"), runner, inference
@@ -145,19 +152,27 @@ def test_voice_generation_and_sample_flow(server, tmp_path):
     })
     assert "声音描述" in rejected.json()["error"]["message"]
 
-    # Generations stay temporary until saved, and the saved sample keeps where it came from.
-    first = ok(client.post("/admin/api/generations", json={"voice_id": design["id"], "input": "清晨，山谷里响起了钟声。"}))
-    second = ok(client.post("/admin/api/generations", json={"voice_id": design["id"], "input": "第二次。"}))
-    assert first["seed"] != second["seed"] or first["id"] != second["id"]
+    # Generations render any configuration, saved as a voice or not, and record only the configuration.
+    # They stay temporary until saved; the saved sample keeps the configuration, enough to become a voice again.
+    config = {key: design[key] for key in ("model_id", "runtime", "params")}
+    first = ok(client.post("/admin/api/generations", json=config | {"input": "清晨，山谷里响起了钟声。"}))
+    tuned = config | {"params": design["params"] | {"instructions": "沙哑的老人声音"}}
+    second = ok(client.post("/admin/api/generations", json=tuned | {"input": "第二次。"}))
+    assert not {"voice_id", "voice_name", "edited"} & set(first) and second["params"]["instructions"] == "沙哑的老人声音"
+    assert inference.requests[-1][1]["params"]["instructions"] == "沙哑的老人声音"
     assert inference.requests[-1][1]["seed"] == second["seed"]
     assert ok(client.get("/admin/api/state"))["samples"] == []
     ok(client.delete(f"/admin/api/generations/{second['id']}"))
     sample = ok(client.post(f"/admin/api/generations/{first['id']}/save",
                             json={"name": "设计结果", "transcript": first["text"], "note": ""}))
-    assert sample["source"] == "generated" and sample["origin"]["voice_name"] == "电台"
-    assert sample["origin"]["model_id"] == DESIGN_Q8 and sample["origin"]["seed"] == first["seed"]
-    assert ["语言", "汉语"] in sample["origin"]["summary"]
+    origin = sample["origin"]
+    assert sample["source"] == "generated" and not {"voice_id", "voice_name", "edited"} & set(origin)
+    assert origin["model_id"] == DESIGN_Q8 and origin["seed"] == first["seed"]
+    assert ["语言", "汉语"] in origin["summary"]
     assert client.get(f"/admin/api/samples/{sample['id']}/audio").content.startswith(b"RIFF")
+    again = ok(client.post("/admin/api/voices", json={"name": "设计结果", **{key: origin[key] for key in config}}))
+    assert again["params"] == design["params"]
+    ok(client.delete(f"/admin/api/voices/{again['id']}"))
 
     clone = {"name": "克隆", "model_id": BASE_Q8, "runtime": CUDA,
              "params": {"language": "Chinese", "sample_id": sample["id"], "speaker_only": False}}
@@ -166,6 +181,10 @@ def test_voice_generation_and_sample_flow(server, tmp_path):
     listed = ok(client.get("/v1/audio/voices"))["data"]
     assert {voice["id"] for voice in listed} == {design["id"], small["id"], large["id"]}
     assert next(v for v in listed if v["id"] == small["id"])["language_name"] == "汉语"
+    preview = {model["id"]: model["sample_texts"] for model in ok(client.get("/admin/api/state"))["models"]}
+    assert preview[BASE_Q8]["Chinese"].startswith("清晨") and set(preview[BASE_Q8]) == {
+        value for value, _ in MODELS[BASE_Q8].param("language").options}
+    assert set(preview["kokoro-v1.0-pytorch-fp32"]) == {"z", "a", "b"}
 
     speech = {"model": "tts-1", "input": "窗外的风轻了。", "voice": {"id": large["id"]}, "response_format": "wav"}
     result = client.post("/v1/audio/speech", json=speech | {"speed": 2})
@@ -197,7 +216,10 @@ def test_unavailable_voices_are_hidden_from_clients(server, tmp_path):
         "name": "内置", "model_id": PRESET_Q8, "runtime": CUDA, "params": {"language": "English", "speaker": "ryan"},
     }))
     assert [item["id"] for item in ok(client.get("/v1/audio/voices"))["data"]] == [voice["id"]]
-    runner.backends["qwentts"] = runner.backends["qwentts"] | {"devices": []}
+    ready = runner.backends["qwentts"]
+    runner.backends["qwentts"] = ready | {"unavailable_languages": {"English": "spaCy 英语模型"}}
+    assert ok(client.get("/admin/api/state"))["voices"][0]["problem"] == "英语需要 spaCy 英语模型"
+    runner.backends["qwentts"] = ready | {"devices": []}
     state = ok(client.get("/admin/api/state"))
     assert state["voices"][0]["problem"] == "qwentts.cpp 无法使用 cuda:0"
     assert ok(client.get("/v1/audio/voices"))["data"] == []
@@ -205,6 +227,27 @@ def test_unavailable_voices_are_hidden_from_clients(server, tmp_path):
         (tmp_path / "weights" / spec.path).unlink()
     assert ok(client.get("/admin/api/state"))["voices"][0]["problem"] == "模型文件失效"
     assert client.post("/v1/audio/speech", json={"model": "tts-1", "input": "你好", "voice": voice["id"]}).status_code == 409
+
+
+def test_environment_is_reported_layer_by_layer(server):
+    _, runner, _ = server
+    libraries = [{"state": "missing", "missing": ["en_core_web_sm"]} if library.id == "en-core-web-sm"
+                 else {"state": "ready"} for library in BACKENDS["kokoro"].libraries]
+    view = service.environment_view("kokoro", {
+        "python": "C:/py/python.exe", "backend": {"state": "ready", "version": "0.9.4", "installed": True},
+        "framework": {"state": "ready", "version": "2.15.0", "build": "CPU", "devices": [{"id": "cpu", "name": "CPU"}]},
+        "libraries": libraries}, "unused")
+    assert view["framework"]["label"] == "PyTorch" and view["devices"] == [{"id": "cpu", "name": "CPU"}]
+    # A missing optional library blocks only the languages it serves, not the backend.
+    assert view["state"] == "ready" and view["unavailable_languages"] == {"a": "spaCy 英语模型", "b": "spaCy 英语模型"}
+    spacy = next(library for library in view["libraries"] if library["id"] == "en-core-web-sm")
+    assert spacy["install"] == '& "C:/py/python.exe" -m spacy download en_core_web_sm' and view["install"] == ""
+
+    absent = service.environment_view("qwentts", {"backend": {"state": "unavailable", "installed": False}}, "C:/py.exe")
+    assert absent["install"] == '& "C:/py.exe" -m pip install "realtimetts-qwen-native[cuda12]==0.2.3"'
+    assert absent["devices"] == [] and absent["framework"]["state"] == "unavailable"
+    state = runner.state()
+    assert state["hardware"]["cpu"]["threads"] == 8 and state["backends"]["kokoro"]["framework"]["id"] == "pytorch"
 
 
 def test_deleting_a_download_keeps_shared_files(server, monkeypatch):
@@ -228,6 +271,33 @@ def test_deleting_a_download_keeps_shared_files(server, monkeypatch):
     ok(client.delete("/admin/api/models/second/files"))
     assert not any(directory.iterdir())
     assert set(models_by_state(client).values()) == {"absent"}
+
+
+def test_logs_stay_bounded_and_only_failed_downloads_keep_one(server, tmp_path):
+    client, runner, _ = server
+    log = RollingLog(tmp_path / "worker.log", limit=100)
+    for index in range(30):
+        log.write(f"line {index:03}\n")
+    log.close()
+    assert (tmp_path / "worker.log.1").stat().st_size >= 100 and (tmp_path / "worker.log").stat().st_size < 100
+    assert (tmp_path / "worker.log").read_text(encoding="utf-8").endswith("line 029\n")
+
+    root = runner.settings.root
+    with runner.db.connect(write=True) as db:
+        runner.db.mark_downloaded(BASE_Q8, db)
+    (root / f"download-{BASE_Q8}.log").write_text("done", encoding="utf-8")
+    (root / "download-failed.log").write_text("HTTP 503", encoding="utf-8")
+    (root / "worker-cpu.log").write_text("busy", encoding="utf-8")
+    Runner(runner.settings, StubAudio(), probe, hardware).close()
+    assert not (root / f"download-{BASE_Q8}.log").exists()
+
+    logs = {item["name"]: item["deletable"] for item in ok(client.get("/admin/api/state"))["logs"]}
+    assert logs == {"download-failed.log": True, "worker-cpu.log": False}
+    assert client.delete("/admin/api/logs/worker-cpu.log").status_code == 409
+    ok(client.delete("/admin/api/logs/download-failed.log"))
+    assert not (root / "download-failed.log").exists()
+    ok(client.delete("/admin/api/logs/download-failed.log"))
+    assert client.delete("/admin/api/logs/runner.sqlite3").status_code == 404
 
 
 def test_public_listener_excludes_admin(server):
@@ -258,10 +328,10 @@ def test_settings_precedence_and_runtime_python(tmp_path, monkeypatch):
     root = tmp_path / "runner"
     root.mkdir()
     (root / "server.toml").write_text(
-        'models_dir = "../weights"\n[server]\nport = 17808\n[runtime_python]\npytorch = "C:/py/python.exe"\n',
+        'models_dir = "../weights"\n[server]\nport = 17808\n[runtime_python]\nkokoro = "C:/py/python.exe"\n',
         encoding="utf-8")
     monkeypatch.setenv("TTS_FASTER_RUNNER_DATA_DIR", str(tmp_path / "env"))
     settings = Settings.read(root)
     assert (settings.root, settings.models_dir, settings.port) == (root, tmp_path / "weights", 17808)
-    assert settings.runtime_python == {"pytorch": "C:/py/python.exe"}
+    assert settings.runtime_python == {"kokoro": "C:/py/python.exe"}
     assert Settings.read().root == tmp_path / "env"

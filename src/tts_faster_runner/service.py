@@ -9,8 +9,9 @@ import threading
 import time
 import uuid
 
+from . import probe as probes
 from .audio import MAX_SAMPLE_BYTES, RATE, encode, read_wav
-from .catalog import BACKENDS, MODELS, QWEN_SPEAKERS, valid_device
+from .catalog import BACKENDS, FRAMEWORKS, MODELS, QWEN_SPEAKERS, valid_device
 from .database import Database, RunnerError, now
 from .inference import NO_WINDOW, Inference, child_env
 from .text import plan_text
@@ -23,7 +24,7 @@ PARAM_LABELS = {"language": "语言", "speaker": "内置音色", "instructions":
 
 
 def run_probe(settings):
-    """Check a backend in the Python it will actually run in."""
+    """Check an inference backend in the Python it will actually run in."""
     def probe(backend):
         python = settings.runtime_python.get(backend, sys.executable)
         try:
@@ -31,7 +32,7 @@ def run_probe(settings):
                                     text=True, encoding="utf-8", errors="replace", timeout=180,
                                     env=child_env(), creationflags=NO_WINDOW)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return {"state": "unavailable", "message": f"无法运行检测：{exc}"}
+            return {"python": python, "backend": {"state": "unavailable", "message": f"无法运行检测：{exc}"}}
         for line in reversed(result.stdout.splitlines()):
             if line.startswith("{"):
                 try:
@@ -39,26 +40,68 @@ def run_probe(settings):
                 except ValueError:
                     break
         lines = result.stderr.strip().splitlines()
-        return {"state": "unavailable", "message": lines[-1] if lines else "检测没有返回结果。"}
+        return {"python": python, "backend": {"state": "unavailable",
+                                              "message": lines[-1] if lines else "检测没有返回结果"}}
     return probe
 
 
+def environment_view(key, report, python):
+    """Spell out one backend's probe report layer by layer, with commands for what is missing."""
+    spec, framework = BACKENDS[key], FRAMEWORKS[BACKENDS[key].framework]
+    python = report.get("python") or python
+    command = f'& "{python}" -m '
+    backend = report.get("backend", {})
+    found = report.get("framework", {})
+    items = report.get("libraries") or [{} for _ in spec.libraries]
+    libraries = [{"id": library.id, "label": library.label, "state": item.get("state", "missing"),
+                  "version": item.get("version", ""), "missing": item.get("missing", list(library.modules)),
+                  "languages": list(library.languages), "install": command + library.install}
+                 for library, item in zip(spec.libraries, items)]
+    unavailable = {language: library["label"] for library in libraries if library["state"] != "ready"
+                   for language in library["languages"]}
+    framework_state = found.get("state", "unavailable")
+    return {
+        "label": spec.label, "state": backend.get("state", "unavailable"), "version": backend.get("version", ""),
+        "message": backend.get("message", ""), "python": python,
+        "install": "" if backend.get("installed") else command + spec.install,
+        "framework": {"id": framework.id, "label": framework.label, "unusable_help": framework.unusable_help,
+                      "state": framework_state,
+                      "version": found.get("version", ""), "build": found.get("build", ""),
+                      "message": found.get("message", ""), "devices": found.get("devices", [])},
+        "libraries": libraries, "unavailable_languages": unavailable,
+        "devices": found.get("devices", []) if framework_state == "ready" else [],
+    }
+
+
+def checking_view(key):
+    spec = BACKENDS[key]
+    framework = FRAMEWORKS[spec.framework]
+    return {"label": spec.label, "state": "checking", "framework": {"id": framework.id, "label": framework.label,
+            "state": "checking", "devices": []}, "libraries": [], "unavailable_languages": {}, "devices": []}
+
+
 class Runner:
-    def __init__(self, settings, inference=None, probe=None):
+    def __init__(self, settings, inference=None, probe=None, hardware=None):
         self.settings = settings
         settings.prepare()
         self.db = Database(settings.root / "runner.sqlite3")
         self.inference = inference if inference is not None else Inference(settings)
         self.probe = probe or run_probe(settings)
+        self.check_hardware = hardware or probes.hardware
         self.lock = threading.Lock()
         self.downloads = {}
-        self.backends = {key: {"state": "checking"} for key in BACKENDS}
+        self.backends = {key: checking_view(key) for key in BACKENDS}
+        self.hardware = {"state": "checking"}
         self.detection = []
         self.generations = OrderedDict()
         self.errors = deque(maxlen=20)
         # Unsaved generations do not outlive the service.
         for path in settings.generations_dir.glob("*.wav"):
             path.unlink(missing_ok=True)
+        # Only failed downloads keep a log.
+        with self.db.connect() as db:
+            for model_id in self.db.downloaded(db):
+                self._download_log(model_id).unlink(missing_ok=True)
         self.detect()
 
     @staticmethod
@@ -76,8 +119,10 @@ class Runner:
     def detect(self, wait=False):
         with self.lock:
             if not any(thread.is_alive() for thread in self.detection):
-                self.backends = {key: {"state": "checking"} for key in BACKENDS}
+                self.backends = {key: checking_view(key) for key in BACKENDS}
+                self.hardware = {"state": "checking"}
                 self.detection = [threading.Thread(target=self._detect, args=(key,), daemon=True) for key in BACKENDS]
+                self.detection.append(threading.Thread(target=self._detect_hardware, daemon=True))
                 for thread in self.detection:
                     thread.start()
             threads = list(self.detection)
@@ -86,13 +131,22 @@ class Runner:
                 thread.join()
 
     def _detect(self, backend):
+        python = self.settings.runtime_python.get(backend, sys.executable)
         try:
             report = self.probe(backend)
         except Exception as exc:
-            report = {"state": "unavailable", "message": str(exc)}
-        report = {"devices": [], "notes": [], "message": "", "version": ""} | report
+            report = {"backend": {"state": "unavailable", "message": str(exc)}}
+        view = environment_view(backend, report, python)
         with self.lock:
-            self.backends[backend] = report
+            self.backends[backend] = view
+
+    def _detect_hardware(self):
+        try:
+            report = {"state": "ready", **self.check_hardware()}
+        except Exception as exc:
+            report = {"state": "unavailable", "message": str(exc), "gpus": [], "cpu": {}}
+        with self.lock:
+            self.hardware = report
 
     # Model files
 
@@ -169,7 +223,7 @@ class Runner:
                 return
             directory = self._download_dir(model)
             directory.mkdir(parents=True, exist_ok=True)
-            log = self.settings.root / f"download-{model.id}.log"
+            log = self._download_log(model.id)
             job = {"repo": model.repo, "revision": model.revision, "patterns": model.download_patterns(),
                    "directory": str(directory)}
             with log.open("w", encoding="utf-8") as output:
@@ -189,6 +243,7 @@ class Runner:
                 return
             if job["state"] == "cancelled":
                 del self.downloads[model.id]
+                log.unlink(missing_ok=True)
                 return
         result = None
         if code != 0:
@@ -203,6 +258,7 @@ class Runner:
             else:
                 with self.db.connect(write=True) as db:
                     self.db.mark_downloaded(model.id, db)
+                log.unlink(missing_ok=True)
         with self.lock:
             if result:
                 self.downloads[model.id] = result
@@ -329,16 +385,20 @@ class Runner:
             result[param.key] = value
         return result
 
+    def _config(self, data, db):
+        """Check a voice configuration (model, runtime and params) whether or not it is saved as a voice."""
+        model = self.model(data["model_id"])
+        paths = self._ready_paths(model, db)
+        runtime = {"backend": data["runtime"].get("backend"), "device": data["runtime"].get("device") or ""}
+        if runtime["backend"] not in model.backends:
+            raise RunnerError("请选择这个模型支持的后端。")
+        if not valid_device(runtime["backend"], runtime["device"]):
+            raise RunnerError("请选择这个后端可用的设备。")
+        return model, paths, runtime, self._check_params(model, paths, data["params"], db)
+
     def voice_save(self, data, key=None):
         with self.db.connect(write=True) as db:
-            model = self.model(data["model_id"])
-            paths = self._ready_paths(model, db)
-            runtime = {"backend": data["runtime"].get("backend"), "device": data["runtime"].get("device") or ""}
-            if runtime["backend"] not in model.backends:
-                raise RunnerError("请选择这个模型支持的后端。")
-            if not valid_device(runtime["backend"], runtime["device"]):
-                raise RunnerError("请选择这个后端可用的设备。")
-            params = self._check_params(model, paths, data["params"], db)
+            model, _, runtime, params = self._config(data, db)
             record = {"name": data["name"], "model_id": model.id, "runtime": runtime,
                       "sample_id": params.pop("sample_id", None), "params": params}
             row = (self.db.update("voices", key, record, db) if key
@@ -365,6 +425,11 @@ class Runner:
             return f"{label} 不可用"
         if backend.get("state") == "ready" and voice["runtime"]["device"] not in {d["id"] for d in backend["devices"]}:
             return f"{label} 无法使用 {voice['runtime']['device']}"
+        language = voice["params"].get("language")
+        library = backend.get("unavailable_languages", {}).get(language)
+        if library:
+            name = dict(model.param("language").options).get(language, language)
+            return f"{name}需要 {library}"
         sample_id = voice["params"].get("sample_id")
         if sample_id and not self._sample_path(sample_id).is_file():
             return "参考音文件缺失"
@@ -437,15 +502,17 @@ class Runner:
         if model is None:
             raise RunnerError("这条语音的模型已不在清单中。", "model_unavailable", 409)
         paths = self._ready_paths(model, db)
-        sample = None
-        if voice["params"].get("sample_id"):
-            row = self.db.get("samples", voice["params"]["sample_id"], db)
-            path = self._sample_path(row["id"])
-            if not path.is_file():
-                raise RunnerError("参考音文件缺失。", "voice_unavailable", 409)
-            sample = {"id": row["id"], "name": row["name"], "path": str(path), "transcript": row["transcript"]}
         runtime = {"model_id": model.id, **voice["runtime"], "paths": paths}
-        return voice, model, runtime, sample
+        return voice, model, runtime, self._reference(voice["params"].get("sample_id"), db)
+
+    def _reference(self, sample_id, db):
+        if not sample_id:
+            return None
+        row = self.db.get("samples", sample_id, db)
+        path = self._sample_path(row["id"])
+        if not path.is_file():
+            raise RunnerError("参考音文件缺失。", "voice_unavailable", 409)
+        return {"id": row["id"], "name": row["name"], "path": str(path), "transcript": row["transcript"]}
 
     def _render(self, model, runtime, params, sample, text, seed):
         try:
@@ -479,11 +546,13 @@ class Runner:
         return items
 
     def generate(self, data):
+        """Render a voice configuration being tuned. Only the configuration is recorded, not any voice it came from."""
         with self.db.connect() as db:
-            voice, model, runtime, sample = self._resolve(data["voice_id"], db)
+            model, paths, runtime, params = self._config(data, db)
+            sample = self._reference(params.get("sample_id"), db)
         seed = secrets.randbelow(2**31 - 1)
         started = time.perf_counter()
-        audio = self._render(model, runtime, voice["params"], sample, data["input"], seed)
+        audio = self._render(model, {"model_id": model.id, **runtime, "paths": paths}, params, sample, data["input"], seed)
         seconds = time.perf_counter() - started
         try:
             content, _ = encode(audio, "wav")
@@ -493,9 +562,8 @@ class Runner:
         key = uuid.uuid4().hex
         (self.settings.generations_dir / f"{key}.wav").write_bytes(content)
         record = {
-            "id": key, "voice_id": voice["id"], "voice_name": voice["name"],
-            "model_id": model.id, "model_name": model.name, "runtime": dict(voice["runtime"]),
-            "params": dict(voice["params"]), "summary": self._summary(model, voice["params"], sample),
+            "id": key, "model_id": model.id, "model_name": model.name, "runtime": runtime,
+            "params": params, "summary": self._summary(model, params, sample),
             "seed": seed, "text": data["input"], "duration": round(duration, 3), "seconds": round(seconds, 3),
             "rtf": round(seconds / duration, 3) if duration else None, "created_at": now(),
         }
@@ -546,8 +614,27 @@ class Runner:
 
     # Views
 
+    def _download_log(self, model_id):
+        return self.settings.root / f"download-{model_id}.log"
+
     def _logs(self):
-        return [{"name": path.name, "size": path.stat().st_size} for path in sorted(self.settings.root.glob("*.log"))]
+        with self.lock:
+            running = {self._download_log(key).name for key, job in self.downloads.items() if job["state"] == "running"}
+        paths = sorted([*self.settings.root.glob("*.log"), *self.settings.root.glob("*.log.1")])
+        # Worker logs belong to running workers; a download log is free once its download has stopped.
+        return [{"name": path.name, "size": path.stat().st_size,
+                 "deletable": path.name.startswith("download-") and path.suffix == ".log" and path.name not in running}
+                for path in paths]
+
+    def delete_log(self, name):
+        log = next((item for item in self._logs() if item["name"] == name), None)
+        if log is None:
+            if name.startswith("download-") and name.endswith(".log") and "/" not in name and "\\" not in name:
+                return  # Already gone; the page was showing an older list.
+            raise RunnerError("没有这个日志。", "not_found", 404)
+        if not log["deletable"]:
+            raise RunnerError("这个日志正在使用。", "in_use", 409)
+        (self.settings.root / name).unlink(missing_ok=True)
 
     def log_tail(self, name, lines=300):
         if name not in {item["name"] for item in self._logs()}:
@@ -563,7 +650,8 @@ class Runner:
         speakers = {model.id: model.speakers(states[model.id]["paths"] if states[model.id]["state"] in READY else None)
                     for model in MODELS.values()}
         with self.lock:
-            backends = {key: dict(value) | {"label": BACKENDS[key].label} for key, value in self.backends.items()}
+            backends = {key: dict(value) for key, value in self.backends.items()}
+            hardware = dict(self.hardware)
             generations = list(reversed(self.generations.values()))
             errors = list(self.errors)
         values = {key: {speaker["value"] for speaker in items} for key, items in speakers.items()}
@@ -572,7 +660,7 @@ class Runner:
             "models": [model.view() | {"status": states[model.id], "speakers": speakers[model.id]}
                        for model in MODELS.values()],
             "voices": [voice | {"problem": self._voice_problem(voice, states, values, backends)} for voice in voices],
-            "samples": samples, "generations": generations, "backends": backends,
+            "samples": samples, "generations": generations, "backends": backends, "hardware": hardware,
             "loaded": loaded, "errors": errors, "logs": self._logs(),
         }
 

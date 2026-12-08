@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import re
+import signal
 import socket
 import struct
 import sys
@@ -251,8 +252,9 @@ def test_unavailable_voices_are_hidden_from_clients(server, tmp_path):
     assert client.public.post("/v1/audio/speech", json={"model": "tts-1", "input": "你好", "voice": voice["id"]}).status_code == 409
 
 
-def test_environment_is_reported_layer_by_layer(server):
+def test_environment_is_reported_layer_by_layer(server, monkeypatch):
     _, runner, _ = server
+    monkeypatch.setattr(service, "WINDOWS", True)
     libraries = [{"state": "missing", "missing": ["en_core_web_sm"]} if library.id == "en-core-web-sm"
                  else {"state": "ready"} for library in BACKENDS["kokoro"].libraries]
     view = service.environment_view("kokoro", {
@@ -800,7 +802,7 @@ def test_the_network_address_reaches_both_sides(tmp_path):
 
 
 def test_serve_listens_on_each_address_and_port(tmp_path, monkeypatch, capsys):
-    served = {}
+    served, handlers = {}, []
 
     class Server:
         def __init__(self, config):
@@ -808,13 +810,17 @@ def test_serve_listens_on_each_address_and_port(tmp_path, monkeypatch, capsys):
 
         def run(self, sockets):
             served[self.app] = sockets
+            handlers.append(signal.getsignal(signal.SIGTERM))
 
     monkeypatch.setattr(cli, "bind", lambda host, port: contextlib.nullcontext((host, port)))
     monkeypatch.setattr(cli, "Runner", lambda settings: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(cli, "create_app", lambda runner, admin=False: "admin" if admin else "api")
     monkeypatch.setattr(cli, "uvicorn", types.SimpleNamespace(Server=Server, Config=lambda app, port: app))
     settings = Settings.read(tmp_path / "data", lan_host="192.168.1.25")
+    before = signal.getsignal(signal.SIGTERM)
     cli.serve(settings, False)
+    # While serving, SIGTERM ends the service through its cleanup; afterwards the previous handler is back.
+    assert handlers == [cli._terminate, cli._terminate] and signal.getsignal(signal.SIGTERM) == before
     assert served == {"admin": [("127.0.0.1", 17800), ("192.168.1.25", 17800)],
                       "api": [("127.0.0.1", 17801), ("192.168.1.25", 17801)]}
     printed = capsys.readouterr().out
@@ -824,3 +830,21 @@ def test_serve_listens_on_each_address_and_port(tmp_path, monkeypatch, capsys):
     with pytest.raises(ValueError):
         Settings.read(tmp_path / "data", port=17801)
 
+def test_install_commands_follow_the_systems_shell(monkeypatch):
+    monkeypatch.setattr(service, "WINDOWS", False)
+    view = service.environment_view("kokoro", {"python": "/opt/my env/bin/python",
+                                               "backend": {"state": "unavailable", "installed": False}}, "x", hardware())
+    assert view["install"] == "'/opt/my env/bin/python' -m pip install \"kokoro==0.9.4\""
+
+
+def test_a_python_too_new_for_the_backend_gets_no_commands(monkeypatch):
+    monkeypatch.setattr(probes, "sys", types.SimpleNamespace(version_info=(3, 13, 5), executable="py"))
+    monkeypatch.setattr(probes.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setitem(probes.FRAMEWORK_CHECKS, "pytorch", lambda: {"version": "2", "build": "CPU", "devices": []})
+    report = probes.check(BACKENDS["kokoro"])
+    assert messages.render(messages.load(report["backend"]["message"]), "zh") == "需要 Python 3.12，当前是 3.13"
+    view = service.environment_view("kokoro", report, "py", hardware())
+    assert view["install"] == "" and view["framework"]["install"] == []
+    assert [library["install"] for library in view["libraries"]] == [""] * len(view["libraries"])
+    # qwentts.cpp installs on it, so its commands stay.
+    assert not probes.check(BACKENDS["qwentts"])["python_too_new"]

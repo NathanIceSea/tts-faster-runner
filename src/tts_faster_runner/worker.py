@@ -119,6 +119,8 @@ class Kokoro:
         from kokoro import KPipeline
         from .text import plan_text
 
+        # Kokoro's vocoder adds random noise: without the seed the same request sounds, and lasts, a little differently.
+        torch.manual_seed(seed)
         language = params["language"]
         pipeline = self.pipeline(language)
         pack = pipeline.load_single_voice(str(self.voices / f"{params['speaker']}.pt")).to(self.model.device)

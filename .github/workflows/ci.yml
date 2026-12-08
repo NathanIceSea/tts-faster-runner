@@ -14,11 +14,12 @@ permissions:
 
 jobs:
   check:
-    # The service is made for Windows: its install commands are PowerShell and its default paths are Windows paths.
-    runs-on: windows-latest
+    # The two platforms the service supports.
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [windows-latest, ubuntu-latest]
         python: ["3.12", "3.13"]
     defaults:
       run:
@@ -59,9 +60,9 @@ jobs:
           print(f"The wheel carries all {len(files)} admin page files.")
           EOF
 
-      # The wheel is pure Python, so one copy serves every Python version.
+      # The wheel is pure Python, so one copy serves every platform and Python version.
       - name: Keep the packages
-        if: matrix.python == '3.12'
+        if: matrix.os == 'windows-latest' && matrix.python == '3.12'
         uses: actions/upload-artifact@v7
         with:
           name: dist

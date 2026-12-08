@@ -103,6 +103,8 @@ class Backend:
     devices: tuple[str, ...] | None = None
     # What the machine needs for this backend; a machine without it is not offered the backend at all.
     requires: Text | None = None
+    # The first Python version the backend's packages do not install on.
+    python_below: tuple[int, int] | None = None
 
 
 FRAMEWORKS = {
@@ -135,7 +137,7 @@ BACKENDS = {
                                 (QWEN_TTS, TRANSFORMERS, TORCHAUDIO, NUMPY, SCIPY), min_capability=(7, 5), devices=("cuda",),
                                 requires=Text("backend.faster-qwen3-tts.requires")),
     "kokoro": Backend("kokoro", "kokoro", "pytorch", "kokoro", "kokoro", 'pip install "kokoro==0.9.4"',
-                      (MISAKI, MISAKI_ZH, MISAKI_EN, SPACY_EN, NUMPY, SCIPY)),
+                      (MISAKI, MISAKI_ZH, MISAKI_EN, SPACY_EN, NUMPY, SCIPY), python_below=(3, 13)),
 }
 # PyTorch's CUDA builds, newest first, each with the CUDA version the graphics driver must support. The newest
 # one the installed driver supports is offered. Each covers Turing (RTX 20) through Blackwell (RTX 50).

@@ -88,7 +88,7 @@ function render(root) {
     badges: libraryBadge(library.state),
     meta: [library.version, join(library.users, ', '), python(library.backend),
       library.state === 'missing' && t('runtime.missingModules', {modules: library.missing.join(sep)})],
-    body: library.state !== 'ready' && installCommands('library:' + library.key, [{command: library.install}]),
+    body: library.state !== 'ready' && installCommands('library:' + library.key, library.install ? [{command: library.install}] : []),
   }));
 
   // Every entry is a real device: the CPU, and each NVIDIA card with its driver and CUDA version on the card's own

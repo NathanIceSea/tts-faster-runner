@@ -89,7 +89,7 @@ function locate(model) {
   openDialog({
     title: t('models.locate'),
     content: html`<p class="hint">${model.name}</p>
-      ${input('path', t('models.locateField'), current, {required: true, placeholder: t('models.locatePlaceholder')})}
+      ${input('path', t('models.locateField'), current, {required: true, placeholder: t('models.locatePlaceholder', {path: state.service.models_dir})})}
       <p class="hint">${t('models.requiredFiles', {files: model.files.map(file => file.path).join(t('common.listSep'))})}</p>`,
     label: t('models.useFiles'),
     submit: async data => {
@@ -111,7 +111,7 @@ function scan() {
   let scanned = '';
   const {body, submitButton} = openDialog({
     title: t('models.scan'),
-    content: html`${input('path', t('models.scanField'), '', {required: true, placeholder: t('models.scanPlaceholder')})}<div data-part="found"></div>`,
+    content: html`${input('path', t('models.scanField'), '', {required: true, placeholder: t('models.scanPlaceholder', {path: state.service.models_dir})})}<div data-part="found"></div>`,
     label: t('models.scanAction'),
     wide: true,
     submit: async data => {

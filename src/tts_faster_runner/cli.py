@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import signal
 import socket
 import threading
 import time
@@ -34,9 +35,25 @@ def _open_when_started(server, url):
         time.sleep(0.1)
 
 
+def _terminate(signum, frame):
+    raise SystemExit(0)
+
+
+@contextlib.contextmanager
+def _stopping_on_sigterm():
+    """Let SIGTERM (systemd, Docker) end the service the way Ctrl+C does. uvicorn stops serving and then passes the
+    signal on; raising here runs the cleanup, instead of the process dying where it stands and leaving its
+    subprocesses behind."""
+    previous = signal.signal(signal.SIGTERM, _terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def serve(settings, open_browser):
     settings.prepare()
-    with contextlib.ExitStack() as listeners:
+    with _stopping_on_sigterm(), contextlib.ExitStack() as listeners:
         # Take the ports before anything touches the data directory: a second start of the same service fails
         # here, before its startup cleanup could remove the running service's unsaved generations.
         admin_sockets = [listeners.enter_context(bind(host, settings.port)) for host in settings.hosts]
@@ -76,5 +93,7 @@ def main():
     try:
         settings = Settings.read(args.data_dir, port=args.port, api_port=args.api_port, lan_host=args.lan_host)
         serve(settings, args.open)
+    except KeyboardInterrupt:
+        parser.exit(130)
     except (OSError, TypeError, ValueError) as exc:
         parser.exit(1, say(Text("cli.failed", detail=describe(exc))) + "\n")

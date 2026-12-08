@@ -45,14 +45,19 @@ def nvidia_gpus():
 
 
 def _cpu_name():
-    if os.name == "nt":
-        try:
+    try:
+        if os.name == "nt":
             import winreg
             key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
             return winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
-        except OSError:
-            pass
-    return platform.processor() or "CPU"
+        # Linux leaves platform.processor() empty; x86 lists the name in /proc/cpuinfo.
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine() or "CPU"
 
 
 def hardware():
@@ -132,7 +137,13 @@ def check(backend):
     wrong = [f"{library.label} {report['version']}" for library, report in needed if report["state"] == "incompatible"]
     if wrong:
         problems.append(Text("probe.incompatibleLibraries", libraries=Joined(wrong)))
+    too_new = bool(not installed and backend.python_below and sys.version_info[:2] >= backend.python_below)
+    if too_new:
+        # The missing pieces follow from the Python version, which is the one fact to report.
+        major, minor = backend.python_below
+        problems = [Text("probe.pythonTooNew", version="{}.{}".format(*sys.version_info[:2]), needs=f"{major}.{minor - 1}")]
     return {
+        "python_too_new": too_new,
         "python": sys.executable,
         "backend": {"state": "unavailable" if problems else "ready", "version": _version(backend.package) or "",
                     "installed": installed, "message": dump(Joined(problems, "clauses")) if problems else ""},

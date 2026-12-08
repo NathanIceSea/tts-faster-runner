@@ -15,6 +15,9 @@ from .database import RunnerError
 from .messages import Text, describe, load
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+# Seconds to wait for a worker to answer, loading a model or synthesizing, before it is taken to have hung. Both can
+# take minutes: several GB read from a slow disk such as a NAS's, or a long text on a slow processor.
+WORKER_TIMEOUT = 600
 
 
 def child_env(**extra):
@@ -115,7 +118,7 @@ class Worker:
                 hello, _ = ipc.receive(self.socket)
                 if not secrets.compare_digest(str(hello.get("token", "")), token):
                     raise ValueError(Text("error.workerHandshake"))
-                self.socket.settimeout(180)
+                self.socket.settimeout(WORKER_TIMEOUT)
                 self.call("load", runtime=runtime)
             except Exception:
                 self.close()

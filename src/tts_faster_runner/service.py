@@ -2,8 +2,10 @@ from collections import OrderedDict, deque
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -25,6 +27,7 @@ READY = ("downloaded", "specified")
 GENERATION_LIMIT = 30
 SEED_LIMIT = 2**31 - 1
 TEXT_LIMIT = 4096
+WINDOWS = os.name == "nt"
 PROBE_TIMEOUT = 180
 LOG_TAIL_BYTES = 256 * 1024
 PARAM_KEYS = {param.key for model in MODELS.values() for param in model.params}
@@ -53,9 +56,12 @@ def run_probe(settings):
     return probe
 
 
-def powershell(python):
-    """The start of a PowerShell command that runs this Python. Single quotes keep $ and ` in the path literal."""
-    return "& '" + python.replace("'", "''") + "' -m "
+def python_command(python):
+    """The start of a command that runs this Python's modules in this system's shell: PowerShell on Windows, where
+    single quotes keep $ and ` in the path literal, a POSIX shell elsewhere."""
+    if WINDOWS:
+        return "& '" + python.replace("'", "''") + "' -m "
+    return shlex.quote(python) + " -m "
 
 
 def framework_advice(key, found, gpus, command):
@@ -96,7 +102,9 @@ def environment_view(key, report, python, hardware):
     cards decide which devices count: only those the backend's build runs on."""
     spec, framework = BACKENDS[key], FRAMEWORKS[BACKENDS[key].framework]
     python = report.get("python") or python
-    command = powershell(python)
+    command = python_command(python)
+    # A Python the backend does not support: no command could work in it.
+    impossible = bool(report.get("python_too_new"))
     backend = report.get("backend", {})
     found = report.get("framework", {})
     gpus = hardware.get("gpus") or []
@@ -104,11 +112,11 @@ def environment_view(key, report, python, hardware):
     kinds = device_kinds(key)
     devices = [device for device in found.get("devices", [])
                if (device["id"] == "cpu" and "cpu" in kinds) or device["id"] in usable]
-    install, unusable, unusable_reason = framework_advice(key, found, gpus, command)
+    install, unusable, unusable_reason = ([], [], "") if impossible else framework_advice(key, found, gpus, command)
     items = report.get("libraries") or [{} for _ in spec.libraries]
     libraries = [{"id": library.id, "label": library.label, "state": item.get("state", "missing"),
                   "version": item.get("version", ""), "missing": item.get("missing", list(library.modules)),
-                  "languages": list(library.languages), "install": command + library.install}
+                  "languages": list(library.languages), "install": "" if impossible else command + library.install}
                  for library, item in zip(spec.libraries, items)]
     # Language values a missing library blocks, each with that library's id.
     unavailable = {language: library["id"] for library in libraries if library["state"] != "ready"
@@ -121,7 +129,7 @@ def environment_view(key, report, python, hardware):
     return {
         "label": spec.label, "state": state, "version": backend.get("version", ""),
         "message": message, "python": python,
-        "install": "" if backend.get("installed") else command + spec.install,
+        "install": "" if backend.get("installed") or impossible else command + spec.install,
         "framework": {"id": framework.id, "label": framework.label, "state": framework_state,
                       "version": found.get("version", ""), "build": found.get("build", ""),
                       "message": load(found.get("message", "")), "devices": devices, "install": install,
@@ -437,11 +445,11 @@ class Runner:
         with self.lock:
             self.downloads.pop(model.id, None)
 
-    @staticmethod
-    def _absolute(value):
+    def _absolute(self, value):
         path = Path(value.strip().strip('"')).expanduser()
         if not path.is_absolute():
-            raise RunnerError(Text("error.absolutePath"))
+            # The models folder is a full path in this system's own form.
+            raise RunnerError(Text("error.absolutePath", path=str(self.settings.models_dir)))
         return path
 
     def set_location(self, model_id, value):

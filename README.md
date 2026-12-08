@@ -6,7 +6,9 @@ Qwen3-TTS 有两个推理后端。qwentts.cpp 运行 GGUF 权重，运行框架�
 
 ## 安装和运行
 
-需要 Python 3.12 或 3.13。Kokoro 只能装在 Python 3.12 上，用 Python 3.13 时只安装 Qwen3-TTS，或在 `server.toml` 里为 Kokoro 指定一个单独的 Python 3.12 环境（见「数据位置」）。以下命令在项目目录中运行。
+支持 Windows 和 Linux。需要 Python 3.12 或 3.13。Kokoro 只能装在 Python 3.12 上，用 Python 3.13 时只安装 Qwen3-TTS，或在 `server.toml` 里为 Kokoro 指定一个单独的 Python 3.12 环境（见「数据位置」）。以下命令在项目目录中运行，按 Windows PowerShell 写；Linux 上把激活环境换成 `source .venv/bin/activate`，其余相同。
+
+Linux 上有几点不同：qwentts.cpp 需要 glibc 2.35 或更新（Ubuntu 22.04、Debian 12 起）；PyPI 上的 PyTorch 默认就是 CUDA 版，连同 CUDA 库约 3 GB，只用 CPU 时先从 CPU 源安装；只带 Python 3.13 的发行版（如 Debian 13）要用 Kokoro 时，另装一个 3.12（例如用 `uv python install 3.12`），建一个虚拟环境并在 `server.toml` 里指给 Kokoro。
 
 ```powershell
 python -m venv .venv
@@ -43,9 +45,9 @@ tts-faster-runner serve --open
 
 没有图灵或更新显卡的电脑只安装 `".[kokoro]"`。只使用 Qwen3-TTS 时去掉 `kokoro`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。Kokoro v1.1-zh 的普通话里夹带英文时，装有 `en_core_web_sm` 读得最准，没有时改用 espeak 读出英文。从 GitHub Releases 下载 wheel，或把自己构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.0-py3-none-any.whl[qwen-cuda,kokoro]"`（用 PyTorch 路径时换成 `qwen-torch`，并先装 CUDA 版 PyTorch）。也可以通过 `python -m tts_faster_runner serve` 启动。
 
-程序只检测运行环境，不负责安装。检测从设备开始：电脑上的显卡决定能运行哪些推理后端，「运行环境」页只列出这台电脑能运行的推理后端和它们的依赖，分推理后端、运行框架、依赖库和设备显示检测结果，缺少的组件下有可以展开的「安装命令」，给出可以复制的 PowerShell 命令。没有图灵显卡的电脑不列出 qwentts.cpp，没有图灵或更新显卡的电脑不列出 faster-qwen3-tts。qwentts.cpp 需要支持 CUDA 12 的 NVIDIA 驱动。缺少某个语言需要的依赖库时，只有这个语言不可选，例如没有 spaCy 英语模型时，Kokoro 的美式英语和英式英语不可选。
+程序只检测运行环境，不负责安装。检测从设备开始：电脑上的显卡决定能运行哪些推理后端，「运行环境」页只列出这台电脑能运行的推理后端和它们的依赖，分推理后端、运行框架、依赖库和设备显示检测结果，缺少的组件下有可以展开的「安装命令」，给出可以复制的命令，Windows 上是 PowerShell 写法，Linux 上是 shell 写法。没有图灵显卡的电脑不列出 qwentts.cpp，没有图灵或更新显卡的电脑不列出 faster-qwen3-tts。qwentts.cpp 需要支持 CUDA 12 的 NVIDIA 驱动。缺少某个语言需要的依赖库时，只有这个语言不可选，例如没有 spaCy 英语模型时，Kokoro 的美式英语和英式英语不可选。
 
-PyTorch 有 CPU 版和 CUDA 版，一个 Python 环境里只能装其中一种。CPU 版体积小，只能用 CPU；CUDA 版体积大得多，CPU 和 NVIDIA 显卡都能用，在 CPU 上的速度与 CPU 版相同。有 NVIDIA 显卡时两种都能用，「运行环境」页并列给出两条安装命令，CUDA 版按显卡驱动支持的 CUDA 版本选择对应的构建。`pip install kokoro` 在没有装 PyTorch 时会装上 CPU 版，要让 Kokoro 用显卡，先装 CUDA 版 PyTorch；已经装了 CPU 版时，页面给出换装命令。PyTorch 的构建缺少某张显卡的架构时，这张显卡不出现在可选设备中，页面同样给出换装命令。
+PyTorch 有 CPU 版和 CUDA 版，一个 Python 环境里只能装其中一种。CPU 版体积小，只能用 CPU；CUDA 版体积大得多，CPU 和 NVIDIA 显卡都能用，在 CPU 上的速度与 CPU 版相同。有 NVIDIA 显卡时两种都能用，「运行环境」页并列给出两条安装命令，CUDA 版按显卡驱动支持的 CUDA 版本选择对应的构建。`pip install kokoro` 在没有装 PyTorch 时，Windows 上装上 CPU 版，Linux 上装上 CUDA 版；要在 Windows 上让 Kokoro 用显卡，先装 CUDA 版 PyTorch；已经装了 CPU 版时，页面给出换装命令。PyTorch 的构建缺少某张显卡的架构时，这张显卡不出现在可选设备中，页面同样给出换装命令。
 
 服务用两个端口：管理页面和管理接口在 17800，OpenAI 兼容的客户端 API 在 17801。启动时会打印管理地址，形如 `http://127.0.0.1:17800/?token=…`。管理界面需要这个令牌，用打印的地址或 `--open` 打开一次，浏览器就会记住，之后直接打开 `http://127.0.0.1:17800` 即可。令牌保存在数据目录的 `admin-token` 文件里，重启后不变；删除这个文件，下次启动时会换成新的令牌，之前的浏览器需要重新用打印的地址打开。侧栏底部可以切换主题（跟随系统、浅色、深色）和界面语言（中文、英文）。[`realtimetts-qwen-native`](https://pypi.org/project/realtimetts-qwen-native/) · [PyTorch 安装说明](https://pytorch.org/get-started/locally/)
 
@@ -112,7 +114,7 @@ Invoke-WebRequest -Method Post -Uri http://127.0.0.1:17801/v1/audio/speech `
 
 ## 数据位置
 
-`--data-dir` 优先，其次是环境变量 `TTS_FASTER_RUNNER_DATA_DIR`，最后是系统用户数据目录。Windows 默认使用 `%LOCALAPPDATA%\tts-faster-runner`。「状态」页可查看当前目录。
+`--data-dir` 优先，其次是环境变量 `TTS_FASTER_RUNNER_DATA_DIR`，最后是系统用户数据目录。Windows 默认使用 `%LOCALAPPDATA%\tts-faster-runner`，Linux 默认使用 `~/.local/share/tts-faster-runner`。「状态」页可查看当前目录。
 
 ```powershell
 tts-faster-runner serve --data-dir "D:\TTS\Runner" --open
@@ -137,7 +139,7 @@ kokoro = 'D:\TTS\KokoroRuntime\Scripts\python.exe'
 
 ## 开发
 
-CI 在每次推送到 main、每个拉取请求和每个版本标签时于 GitHub Actions 上运行，在 Windows 上分别用 Python 3.12 和 3.13 跑测试、检查管理界面脚本的语法、构建 sdist 和 wheel，并核对管理界面的每个文件都打进了 wheel。构建出的包作为附件 `dist` 留在这次运行的记录里，可以下载试用。测试用替身代替模型和推理，不需要模型、显卡或推理后端；检查脚本语法需要 Node.js。提交前可以在本机运行同样的检查：
+CI 在每次推送到 main、每个拉取请求和每个版本标签时于 GitHub Actions 上运行，在 Windows 和 Linux 上分别用 Python 3.12 和 3.13 跑测试、检查管理界面脚本的语法、构建 sdist 和 wheel，并核对管理界面的每个文件都打进了 wheel。构建出的包作为附件 `dist` 留在这次运行的记录里，可以下载试用。测试用替身代替模型和推理，不需要模型、显卡或推理后端；检查脚本语法需要 Node.js。提交前可以在本机运行同样的检查：
 
 ```powershell
 python -m pip install -e ".[test]" build

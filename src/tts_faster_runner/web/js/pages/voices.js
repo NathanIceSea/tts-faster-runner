@@ -1,7 +1,7 @@
 // 语音: the saved voices clients call by ID.
 
 import {t} from '../i18n.js';
-import {go, html, isReady, modelOf, runtimeLabel, state, voiceOf} from '../lib.js';
+import {go, html, modelOf, runtimeLabel, state, usable, voiceOf} from '../lib.js';
 import {badge, button, confirmDelete, copyButton, emptyCard, facts, item, link, list, pageHead} from '../ui.js';
 import {configOf, openVoiceDialog, paramsSummary} from '../voice.js';
 import {useConfig} from './studio.js';
@@ -25,7 +25,7 @@ function voiceItem(voice) {
 }
 
 function render(root) {
-  const ready = state.models.some(isReady);
+  const ready = state.models.some(usable);
   const content = state.voices.length ? list(state.voices.map(voiceItem)) :
     ready ? emptyCard(t('voices.empty')) : emptyCard(t('voices.noModels'), link(t('voices.goModels'), 'models'));
   root.innerHTML = String(html`${pageHead(t('page.voices'), button(t('voice.newTitle'), 'voice-new', {kind: 'primary', disabled: !ready}))}${content}`);

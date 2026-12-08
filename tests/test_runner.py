@@ -14,7 +14,7 @@ import pytest
 from tts_faster_runner import cli, messages, probe as probes, service
 from tts_faster_runner.api import admin_cookie, create_app
 from tts_faster_runner.audio import RATE, pcm16, wav_bytes
-from tts_faster_runner.catalog import BACKENDS, FileSpec, MODELS, Model
+from tts_faster_runner.catalog import BACKENDS, FileSpec, MODELS, Model, torch_cuda_build as catalog_build
 from tts_faster_runner.config import Settings
 from tts_faster_runner.inference import RollingLog
 from tts_faster_runner.messages import Text
@@ -54,8 +54,11 @@ def probe(backend):
             "libraries": [{"state": "ready"} for _ in BACKENDS[backend].libraries]}
 
 
-def hardware():
-    return {"cpu": {"name": "CPU", "threads": 8}, "gpus": [], "driver": None, "cuda": None}
+TURING = {"id": "cuda:0", "name": "GPU", "memory": 8, "driver": "1", "capability": "7.5", "cuda": "13.5"}
+
+
+def hardware(*gpus):
+    return {"cpu": {"name": "CPU", "threads": 8}, "gpus": list(gpus or [TURING])}
 
 
 def gguf(path, metadata):
@@ -251,14 +254,19 @@ def test_environment_is_reported_layer_by_layer(server):
     view = service.environment_view("kokoro", {
         "python": "C:/py/python.exe", "backend": {"state": "ready", "version": "0.9.4", "installed": True},
         "framework": {"state": "ready", "version": "2.15.0", "build": "CPU", "devices": [{"id": "cpu", "name": "CPU"}]},
-        "libraries": libraries}, "unused")
+        "libraries": libraries}, "unused", hardware())
     assert view["framework"]["label"] == "PyTorch" and view["devices"] == [{"id": "cpu", "name": "CPU"}]
+    # The CPU build cannot reach the card: switching to the CUDA build the driver supports is offered.
+    assert view["framework"]["unusable"] == [{"id": "cuda:0", "name": "GPU"}] and view["framework"]["unusable_reason"] == ""
+    assert [option["command"] for option in view["framework"]["install"]] == [
+        "& 'C:/py/python.exe' -m pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu134"]
     # A missing optional library blocks only the languages it serves, not the backend.
     assert view["state"] == "ready" and view["unavailable_languages"] == {"a": "en-core-web-sm", "b": "en-core-web-sm"}
     spacy = next(library for library in view["libraries"] if library["id"] == "en-core-web-sm")
     assert spacy["install"] == "& 'C:/py/python.exe' -m spacy download en_core_web_sm" and view["install"] == ""
 
-    absent = service.environment_view("qwentts", {"backend": {"state": "unavailable", "installed": False}}, "C:/py.exe")
+    absent = service.environment_view("qwentts", {"backend": {"state": "unavailable", "installed": False}}, "C:/py.exe",
+                                      hardware())
     assert absent["install"] == "& 'C:/py.exe' -m pip install \"realtimetts-qwen-native[cuda12]==0.2.3\""
     assert absent["devices"] == [] and absent["framework"]["state"] == "unavailable"
     state = runner.state()
@@ -556,3 +564,86 @@ def test_settings_precedence_and_runtime_python(tmp_path, monkeypatch):
     assert (settings.root, settings.models_dir, settings.port) == (root, tmp_path / "weights", 17808)
     assert settings.runtime_python == {"kokoro": "C:/py/python.exe"}
     assert Settings.read().root == tmp_path / "env"
+
+
+def test_the_machine_decides_which_backends_are_offered(tmp_path):
+    """qwentts.cpp's build runs on Turing cards only: a machine without one is not offered it, and is not even
+    checked for it. Its other cards do not count as qwentts.cpp devices."""
+    checked = []
+
+    def recording_probe(backend):
+        checked.append(backend)
+        report = probe(backend)
+        if backend == "qwentts":
+            report["framework"]["devices"] = [{"id": "cuda:0", "name": "GPU"}, {"id": "cuda:1", "name": "RTX 4090"}]
+        return report
+
+    ada = {"id": "cuda:1", "name": "RTX 4090", "memory": 24, "driver": "1", "capability": "8.9", "cuda": "13.5"}
+    for case, (gpus, offered) in enumerate((((TURING, ada), ["cuda:0"]), ((ada,), None), ((), None))):
+        checked.clear()
+        runner = Runner(Settings.read(tmp_path / f"data-{case}"), StubAudio(), recording_probe,
+                        lambda: {"cpu": {}, "gpus": list(gpus)})
+        try:
+            runner.detect(wait=True)
+            backends = runner.state()["backends"]
+            assert backends["kokoro"]["state"] == "ready" and "kokoro" in checked
+            if offered:
+                assert [device["id"] for device in backends["qwentts"]["devices"]] == offered
+            else:
+                assert backends["qwentts"]["state"] == "unsupported" and "qwentts" not in checked
+                assert backends["qwentts"]["message"] == Text("backend.qwentts.requires")
+                assert runner._problem({"model_id": DESIGN_Q8, "runtime": CUDA, "params": {}},
+                                       {DESIGN_Q8: {"state": "downloaded"}}, backends) == \
+                    Text("problem.backendUnsupportedHere", backend="qwentts.cpp")
+        finally:
+            runner.close()
+
+
+def test_pytorch_is_offered_in_both_builds_where_both_run():
+    cpu_only = "& 'py' -m pip install torch --index-url https://download.pytorch.org/whl/cpu"
+    missing = {"state": "unavailable", "installed": False}
+    install, unusable, _ = service.framework_advice("kokoro", missing, [TURING], "& 'py' -m ")
+    assert [option["command"] for option in install] == [
+        cpu_only, "& 'py' -m pip install torch --index-url https://download.pytorch.org/whl/cu134"]
+    assert [option["label"] for option in install] == [Text("framework.pytorch.cpu"), Text("framework.pytorch.cuda")]
+    # Without a card, or with a card older than Turing, only the CPU build runs here.
+    pascal = TURING | {"capability": "6.1"}
+    for gpus in ([], [pascal]):
+        install, _, _ = service.framework_advice("kokoro", missing, gpus, "& 'py' -m ")
+        assert [option["command"] for option in install] == [cpu_only]
+    # A CUDA build that lacks the card's architecture, and a driver too old for any CUDA build.
+    cuda_build = {"state": "ready", "build": "CUDA 12.6", "devices": [{"id": "cpu", "name": "CPU"}]}
+    install, unusable, help_text = service.framework_advice("kokoro", cuda_build, [TURING | {"cuda": "12.9"}], "& 'py' -m ")
+    assert unusable == [{"id": "cuda:0", "name": "GPU"}] and help_text == ""
+    assert install[0]["command"].endswith("--force-reinstall torch --index-url https://download.pytorch.org/whl/cu128")
+    install, unusable, help_text = service.framework_advice("kokoro", cuda_build, [TURING | {"cuda": "12.4"}], "& 'py' -m ")
+    assert install == [] and help_text == Text("framework.pytorch.driverTooOld")
+    # qwentts.cpp installs its own framework.
+    assert service.framework_advice("qwentts", missing, [TURING], "& 'py' -m ") == ([], [], "")
+    assert [catalog_build(version) for version in ("13.5", "13.2", "13.1", "12.9", "12.6", "12.4", None)] == [
+        "cu134", "cu132", "cu130", "cu128", "cu126", None, None]
+
+
+def test_cards_are_read_with_their_compute_capability(monkeypatch):
+    answers = {
+        "index,name,memory.total,driver_version,compute_cap": "0, NVIDIA GeForce RTX 2080, 8192, 621.24, 7.5\n",
+        "index,name,memory.total,driver_version": "0, Old Card, 4096, 470.00\n",
+    }
+    monkeypatch.setattr(probes, "_run", lambda command: answers.get(command[1].split("=", 1)[1], ""))
+    assert probes.nvidia_gpus() == [{"id": "cuda:0", "name": "NVIDIA GeForce RTX 2080", "memory": 8,
+                                     "driver": "621.24", "capability": "7.5"}]
+    # A driver that cannot report the capability is asked without it.
+    answers["index,name,memory.total,driver_version,compute_cap"] = "Field \"compute_cap\" is not a valid field\n"
+    assert probes.nvidia_gpus() == [{"id": "cuda:0", "name": "Old Card", "memory": 4, "driver": "470.00",
+                                     "capability": None}]
+
+
+def test_pytorch_offers_only_cards_its_build_has_code_for(monkeypatch):
+    cards = {0: ("RTX 2080", (7, 5)), 1: ("RTX 5090", (12, 0))}
+    cuda = types.SimpleNamespace(is_available=lambda: True, device_count=lambda: 2,
+                           get_arch_list=lambda: ["sm_75", "sm_80", "sm_86", "sm_90", "compute_90"],
+                           get_device_name=lambda index: cards[index][0],
+                           get_device_capability=lambda index: cards[index][1])
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda, __version__="2.6.0+cu126",
+                                                               version=types.SimpleNamespace(cuda="12.6")))
+    assert probes.pytorch()["devices"] == [{"id": "cpu", "name": "CPU"}, {"id": "cuda:0", "name": "RTX 2080"}]

@@ -73,6 +73,24 @@ export const pairs = items => items.length ?
 export const quote = content => html`<p class="quote">${content}</p>`;
 export const command = text => html`<div class="command"><code>${text}</code>${copyButton(text)}</div>`;
 
+// Install commands, folded under one "安装命令" toggle that stays open across redraws. An option may name what
+// it installs.
+const openInstalls = new Set();
+document.addEventListener('toggle', event => {
+  const key = event.target.dataset?.install;
+  if (!key) return;
+  if (event.target.open) openInstalls.add(key);
+  else openInstalls.delete(key);
+}, true);
+
+export function installCommands(key, options) {
+  if (!options.length) return '';
+  return html`<details class="install"${attrs({'data-install': key, open: openInstalls.has(key)})}>
+    <summary>${t('runtime.installCommands')}</summary>
+    <div class="install-body">${options.map(option => html`${option.label &&
+      html`<p class="install-label">${option.label}</p>`}${command(option.command)}`)}</div></details>`;
+}
+
 // Form fields
 
 function field(label, control, {hint = ''} = {}) {

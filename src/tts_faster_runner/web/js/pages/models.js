@@ -1,7 +1,7 @@
 // 模型: the models in the catalog, grouped by family, with their files and what they need to run.
 
 import {t} from '../i18n.js';
-import {READY, api, backendState, dirname, html, join, libraryState, modelOf, modelState, refresh, size, state,
+import {READY, api, backendState, dirname, html, join, libraryState, modelOf, modelState, offered, refresh, size, state,
   tone} from '../lib.js';
 import {badge, button, chip, confirmDelete, facts, input, item, notice, openDialog, pageHead} from '../ui.js';
 
@@ -16,12 +16,17 @@ function capabilities(model) {
   return [...kinds, languages];
 }
 
-// Everything the model needs to run: its backends, their frameworks and their libraries.
+// Everything the model needs to run: its backends, their frameworks and their libraries. Only backends this
+// computer can run are named; a model with none says what it would need.
 function runtimeLine(model) {
+  const ids = model.backends.filter(offered);
+  if (!ids.length) {
+    const backend = state.backends[model.backends[0]];
+    return backend ? html`${chip(backendState('unsupported'), 'bad')} ${backend.message}` : '';
+  }
   const parts = new Map();
-  for (const id of model.backends) {
+  for (const id of ids) {
     const backend = state.backends[id];
-    if (!backend) continue;
     const framework = backend.framework;
     parts.set('backend:' + id, [backend.label, backend.state, backendState(backend.state)]);
     parts.set('framework:' + framework.id, [framework.label, framework.state, backendState(framework.state)]);

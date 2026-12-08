@@ -13,7 +13,8 @@ import uuid
 
 from . import probe as probes
 from .audio import MAX_SAMPLE_BYTES, RATE, encode, read_wav, sample_length_ok
-from .catalog import BACKENDS, FRAMEWORKS, MODELS, valid_device
+from .catalog import (BACKENDS, FRAMEWORKS, MODELS, TORCH_INDEX, supported, torch_cuda_build, usable_gpus,
+                      valid_device)
 from .database import Database, RunnerError, now
 from .inference import NO_WINDOW, Inference, child_env
 from .messages import Joined, Text, describe, load, quoted
@@ -57,13 +58,48 @@ def powershell(python):
     return "& '" + python.replace("'", "''") + "' -m "
 
 
-def environment_view(key, report, python):
-    """Spell out one backend's probe report layer by layer, with commands for what is missing."""
+def _capability(gpu):
+    return tuple(int(part) for part in (gpu.get("capability") or "0.0").split("."))
+
+
+def framework_advice(key, found, gpus, command):
+    """Install commands for a backend's framework, and the cards it could reach but does not, with the reason
+    when no command can help. Only PyTorch is installed on its own: both of its builds are offered when the
+    machine has a card the CUDA build supports (Turing or newer), since both run here. The other frameworks come
+    with their backend."""
+    if BACKENDS[key].framework != "pytorch":
+        return [], [], ""
+    build = torch_cuda_build(next((gpu["cuda"] for gpu in gpus if gpu.get("cuda")), None))
+    cards = [gpu for gpu in gpus if _capability(gpu) >= (7, 5)]
+    if not found.get("installed", True):
+        options = [{"label": Text("framework.pytorch.cpu"), "command": command + f"pip install torch --index-url {TORCH_INDEX}cpu"}]
+        if cards and build:
+            options.append({"label": Text("framework.pytorch.cuda"),
+                            "command": command + f"pip install torch --index-url {TORCH_INDEX}{build}"})
+        return options, [], ""
+    reached = {device["id"] for device in found.get("devices", [])}
+    unusable = [{"id": gpu["id"], "name": gpu["name"]} for gpu in cards if gpu["id"] not in reached]
+    if found.get("state") != "ready" or not unusable:
+        return [], [], ""
+    if not build:
+        return [], unusable, Text("framework.pytorch.driverTooOld")
+    switch = {"label": Text("framework.pytorch.cuda"),
+              "command": command + f"pip install --force-reinstall torch --index-url {TORCH_INDEX}{build}"}
+    return [switch], unusable, ""
+
+
+def environment_view(key, report, python, hardware):
+    """Spell out one backend's probe report layer by layer, with commands for what is missing. The machine's
+    cards decide which devices count: only those the backend's build runs on."""
     spec, framework = BACKENDS[key], FRAMEWORKS[BACKENDS[key].framework]
     python = report.get("python") or python
     command = powershell(python)
     backend = report.get("backend", {})
     found = report.get("framework", {})
+    gpus = hardware.get("gpus") or []
+    usable = {gpu["id"] for gpu in usable_gpus(key, gpus)}
+    devices = [device for device in found.get("devices", []) if device["id"] == "cpu" or device["id"] in usable]
+    install, unusable, unusable_reason = framework_advice(key, found, gpus, command)
     items = report.get("libraries") or [{} for _ in spec.libraries]
     libraries = [{"id": library.id, "label": library.label, "state": item.get("state", "missing"),
                   "version": item.get("version", ""), "missing": item.get("missing", list(library.modules)),
@@ -77,20 +113,31 @@ def environment_view(key, report, python):
         "label": spec.label, "state": backend.get("state", "unavailable"), "version": backend.get("version", ""),
         "message": load(backend.get("message", "")), "python": python,
         "install": "" if backend.get("installed") else command + spec.install,
-        "framework": {"id": framework.id, "label": framework.label, "unusable_help": framework.unusable_help or "",
-                      "state": framework_state,
+        "framework": {"id": framework.id, "label": framework.label, "state": framework_state,
                       "version": found.get("version", ""), "build": found.get("build", ""),
-                      "message": load(found.get("message", "")), "devices": found.get("devices", [])},
+                      "message": load(found.get("message", "")), "devices": devices, "install": install,
+                      "unusable": unusable, "unusable_reason": unusable_reason},
         "libraries": libraries, "unavailable_languages": unavailable,
-        "devices": found.get("devices", []) if framework_state == "ready" else [],
+        "devices": devices if framework_state == "ready" else [],
     }
 
 
-def checking_view(key):
+def _placeholder_view(key, state, message=""):
     spec = BACKENDS[key]
     framework = FRAMEWORKS[spec.framework]
-    return {"label": spec.label, "state": "checking", "framework": {"id": framework.id, "label": framework.label,
-            "state": "checking", "devices": []}, "libraries": [], "unavailable_languages": {}, "devices": []}
+    return {"label": spec.label, "state": state, "message": message, "install": "",
+            "framework": {"id": framework.id, "label": framework.label, "state": state, "devices": [], "install": [],
+                          "unusable": [], "unusable_reason": ""},
+            "libraries": [], "unavailable_languages": {}, "devices": []}
+
+
+def checking_view(key):
+    return _placeholder_view(key, "checking")
+
+
+def unsupported_view(key):
+    """A backend this machine cannot run at all. Pages leave it out; voices that use it say why they cannot run."""
+    return _placeholder_view(key, "unsupported", BACKENDS[key].requires or "")
 
 
 def partial_name(path):
@@ -120,7 +167,7 @@ class Runner:
         self.downloads = {}
         self.backends = {key: checking_view(key) for key in BACKENDS}
         self.hardware = {"state": "checking"}
-        self.detection = []
+        self.detection = None
         self.generations = OrderedDict()
         self.errors = deque(maxlen=20)
         # Unsaved generations do not outlive the service.
@@ -146,13 +193,11 @@ class Runner:
 
     def detect(self, wait=False):
         with self.lock:
-            if not any(thread.is_alive() for thread in self.detection):
+            if not (self.detection and self.detection.is_alive()):
                 self.backends = {key: checking_view(key) for key in BACKENDS}
                 self.hardware = {"state": "checking"}
-                self.detection = [threading.Thread(target=self._detect, args=(key,), daemon=True) for key in BACKENDS]
-                self.detection.append(threading.Thread(target=self._detect_hardware, daemon=True))
-                for thread in self.detection:
-                    thread.start()
+                self.detection = threading.Thread(target=self._detect_all, daemon=True)
+                self.detection.start()
         if wait:
             self._detected()
 
@@ -160,17 +205,35 @@ class Runner:
         """Wait for detection in progress. Requests that act on its verdict (client calls, generations) wait,
         rather than fail during the seconds after a start or a new check."""
         with self.lock:
-            threads = list(self.detection)
+            thread = self.detection
+        if thread:
+            thread.join(PROBE_TIMEOUT + 40)
+
+    def _detect_all(self):
+        """The machine first: its cards decide which backends it can run at all. Only those are checked, in
+        parallel; the others are not offered."""
+        self._detect_hardware()
+        with self.lock:
+            hardware = dict(self.hardware)
+        threads = []
+        for key in BACKENDS:
+            if supported(key, hardware.get("gpus") or []):
+                threads.append(threading.Thread(target=self._detect, args=(key, hardware), daemon=True))
+            else:
+                with self.lock:
+                    self.backends[key] = unsupported_view(key)
+        for thread in threads:
+            thread.start()
         for thread in threads:
             thread.join(PROBE_TIMEOUT + 10)
 
-    def _detect(self, backend):
+    def _detect(self, backend, hardware):
         python = self.settings.runtime_python.get(backend, sys.executable)
         try:
             report = self.probe(backend)
         except Exception as exc:
             report = {"backend": {"state": "unavailable", "message": describe(exc)}}
-        view = environment_view(backend, report, python)
+        view = environment_view(backend, report, python, hardware)
         with self.lock:
             self.backends[backend] = view
 
@@ -475,6 +538,8 @@ class Runner:
         with self.lock:
             backend = self.backends[runtime["backend"]]
             detected = {device["id"] for device in backend["devices"]} if backend["state"] == "ready" else None
+        if backend["state"] == "unsupported":
+            raise RunnerError(Text("error.backendUnsupportedHere", backend=backend["label"]))
         if not valid_device(runtime["backend"], runtime["device"]) or (
                 detected is not None and runtime["device"] not in detected):
             raise RunnerError(Text("error.deviceInvalid"))
@@ -502,6 +567,8 @@ class Runner:
         backend = backends[runtime["backend"]]
         if backend["state"] == "checking":
             return Text("problem.checking")
+        if backend["state"] == "unsupported":
+            return Text("problem.backendUnsupportedHere", backend=backend["label"])
         if backend["state"] != "ready":
             return Text("problem.backendUnavailable", backend=backend["label"])
         if runtime["device"] not in {device["id"] for device in backend["devices"]}:

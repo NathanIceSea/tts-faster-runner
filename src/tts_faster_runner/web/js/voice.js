@@ -3,8 +3,8 @@
 // The editor here is the one form for both.
 
 import {t} from './i18n.js';
-import {api, backendState, deviceLabel, html, isReady, join, modelOf, sampleOf, sampleURL, seconds,
-  sourceLabel, state} from './lib.js';
+import {api, backendState, deviceLabel, html, isReady, join, modelOf, offered, sampleOf, sampleURL, seconds,
+  sourceLabel, state, usable} from './lib.js';
 import {checkbox, copyButton, facts, fieldset, help, input, link, notice, openDialog, quote, select,
   textarea} from './ui.js';
 
@@ -14,9 +14,9 @@ const empty = value => value === undefined || value === null || value === '' || 
 export const configOf = voice => ({name: voice.name, model_id: voice.model_id, runtime: {...voice.runtime},
   params: {...voice.params}});
 
-// A configuration for the given model, or the first ready one; null when no model is ready.
+// A configuration for the given model, or the first usable one; null when no model is usable.
 export function blankConfig({name = '', model_id = '', params = {}} = {}) {
-  const model = modelOf(model_id) ?? state.models.find(isReady);
+  const model = modelOf(model_id) ?? state.models.find(usable);
   return model ? {name, model_id: model.id, runtime: {}, params: {...params}} : null;
 }
 
@@ -155,14 +155,17 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
 
   function drawModel() {
     const options = state.models.map(model => ({value: model.id,
-      label: isReady(model) ? model.name : t('voice.modelNotReady', {name: model.name}),
-      disabled: !isReady(model) && model.id !== config.model_id}));
+      label: !model.backends.some(offered) ? t('voice.modelUnsupported', {name: model.name}) :
+        isReady(model) ? model.name : t('voice.modelNotReady', {name: model.name}),
+      disabled: !usable(model) && model.id !== config.model_id}));
     part('model').innerHTML = String(select('model_id', t('voice.model'), options, config.model_id, {required: true}));
   }
 
   function drawRuntime() {
     const model = modelOf(config.model_id);
-    if (!model.backends.includes(config.runtime.backend)) config.runtime = {backend: model.backends[0], device: ''};
+    if (!model.backends.includes(config.runtime.backend)) {
+      config.runtime = {backend: model.backends.find(offered) ?? model.backends[0], device: ''};
+    }
     const backend = state.backends[config.runtime.backend];
     const devices = backend?.state === 'ready' ? backend.devices : [];
     const options = devices.map(device => ({value: device.id, label: deviceLabel(device)}));
@@ -172,10 +175,13 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
     }
     if (!config.runtime.device) config.runtime.device = (devices.find(device => device.id === 'cpu') ?? devices[0])?.id ?? '';
     part('runtime').innerHTML = String(html`
-      ${select('backend', t('voice.backend'), model.backends.map(id => ({value: id, label: backendLabel(id)})), config.runtime.backend)}
+      ${select('backend', t('voice.backend'), model.backends.filter(id => offered(id) || id === config.runtime.backend)
+        .map(id => ({value: id, label: backendLabel(id)})), config.runtime.backend)}
       ${select('device', t('voice.device'), options.length ? options : [{value: '', label: t('voice.noDevices'), disabled: true}],
         config.runtime.device, {required: true})}`);
-    const hint = backend?.state === 'checking' ? html`${t('voice.checkingRuntime')}` : backend?.state === 'unavailable' ?
+    const hint = backend?.state === 'checking' ? html`${t('voice.checkingRuntime')}` :
+      backend?.state === 'unsupported' ? html`${t('voice.backendUnsupported', {label: backend.label, message: backend.message})}` :
+      backend?.state === 'unavailable' ?
       html`${t('voice.backendUnavailable', {label: backend.label, message: backend.message})}${link(t('voice.runtimeLink'), 'runtime')}` : '';
     part('runtime-hint').innerHTML = String(hint);
     part('runtime-hint').hidden = !hint;

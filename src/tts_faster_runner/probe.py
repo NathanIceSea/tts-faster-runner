@@ -27,15 +27,21 @@ def _run(command):
 
 
 def nvidia_gpus():
-    gpus = []
-    for line in _run(["nvidia-smi", "--query-gpu=index,name,memory.total,driver_version",
-                      "--format=csv,noheader,nounits"]).splitlines():
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) == 4 and parts[0].isdigit():
-            index, name, memory, driver = parts
-            gpus.append({"id": f"cuda:{index}", "name": name,
-                         "memory": round(int(memory) / 1024) if memory.isdigit() else None, "driver": driver})
-    return gpus
+    """The NVIDIA graphics cards with their compute capability, which decides the builds that run on them.
+    A driver too old to report it is asked again without it; its cards then have no capability."""
+    for fields in ("index,name,memory.total,driver_version,compute_cap", "index,name,memory.total,driver_version"):
+        gpus = []
+        for line in _run(["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"]).splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) == fields.count(",") + 1 and parts[0].isdigit():
+                index, name, memory, driver, *capability = parts
+                gpus.append({"id": f"cuda:{index}", "name": name,
+                             "memory": round(int(memory) / 1024) if memory.isdigit() else None, "driver": driver,
+                             "capability": capability[0] if capability and re.fullmatch(r"\d+\.\d+", capability[0])
+                             else None})
+        if gpus:
+            return gpus
+    return []
 
 
 def _cpu_name():
@@ -50,10 +56,12 @@ def _cpu_name():
 
 
 def hardware():
+    """The devices: the CPU and each NVIDIA card. The driver and the CUDA version it supports are facts about the
+    cards, so each card carries them; they are not a device of their own."""
     gpus = nvidia_gpus()
-    match = re.search(r"CUDA (?:UMD )?Version:\s*([\d.]+)", _run(["nvidia-smi"]))
-    return {"cpu": {"name": _cpu_name(), "threads": os.cpu_count()}, "gpus": gpus,
-            "driver": gpus[0]["driver"] if gpus else None, "cuda": match.group(1) if match else None}
+    match = re.search(r"CUDA (?:UMD )?Version:\s*([\d.]+)", _run(["nvidia-smi"])) if gpus else None
+    return {"cpu": {"name": _cpu_name(), "threads": os.cpu_count()},
+            "gpus": [gpu | {"cuda": match.group(1) if match else None} for gpu in gpus]}
 
 
 def _version(name):
@@ -78,11 +86,16 @@ def ggml():
 
 
 def pytorch():
+    """CPU always; a graphics card only when this build carries code for its architecture. PyTorch counts a card
+    whose architecture it lacks as available, then fails on it, so the card is checked the way PyTorch's own
+    warning checks it: the build must hold machine code of the card's major compute capability."""
     import torch
     devices = [{"id": "cpu", "name": "CPU"}]
     if torch.cuda.is_available():
+        majors = {int(arch[3:]) // 10 for arch in torch.cuda.get_arch_list() if re.fullmatch(r"sm_\d+", arch)}
         devices += [{"id": f"cuda:{index}", "name": torch.cuda.get_device_name(index)}
-                    for index in range(torch.cuda.device_count())]
+                    for index in range(torch.cuda.device_count())
+                    if torch.cuda.get_device_capability(index)[0] in majors]
     return {"version": torch.__version__.split("+")[0],
             "build": f"CUDA {torch.version.cuda}" if torch.version.cuda else "CPU", "devices": devices}
 
@@ -94,7 +107,7 @@ def check(backend):
     try:
         framework = {"state": "ready", **FRAMEWORK_CHECKS[backend.framework]()}
     except ModuleNotFoundError as exc:
-        framework = {"state": "unavailable", "message": dump(Text("probe.notInstalled", name=exc.name))}
+        framework = {"state": "unavailable", "installed": False, "message": dump(Text("probe.notInstalled", name=exc.name))}
     except Exception as exc:
         framework = {"state": "unavailable", "message": dump(describe(exc))}
     libraries = []

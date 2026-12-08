@@ -1,7 +1,7 @@
 // 样本库: recorded, uploaded and generated audio, used as reference audio for cloning.
 
 import {t} from '../i18n.js';
-import {SOURCE_KEYS, api, go, html, isReady, runtimeLabel, sampleOf, sampleURL, seconds, sourceLabel, state, time} from '../lib.js';
+import {SOURCE_KEYS, api, go, html, runtimeLabel, sampleOf, sampleURL, seconds, sourceLabel, state, time, usable} from '../lib.js';
 import {badge, button, confirmDelete, emptyCard, facts, input, item, list, notice, openDialog, pageHead, pairs,
   select, textarea} from '../ui.js';
 import {configPairs, saveAsVoice} from '../voice.js';
@@ -68,9 +68,9 @@ function render(root) {
   }));
 }
 
-// Try the sample as reference audio in the studio, with the first ready model that clones.
+// Try the sample as reference audio in the studio, with the first usable model that clones.
 function cloneSample(sample) {
-  const model = state.models.find(entry => isReady(entry) && entry.params.some(param => param.kind === 'sample'));
+  const model = state.models.find(entry => usable(entry) && entry.params.some(param => param.kind === 'sample'));
   if (!model) {
     notice(t('samples.needCloneModel'), true);
     return;

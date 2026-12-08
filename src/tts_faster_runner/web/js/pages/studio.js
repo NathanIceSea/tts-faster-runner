@@ -3,8 +3,8 @@
 // (自定义), and becomes a voice only through 另存为新语音, which asks for the name. Saved voices are not changed here.
 
 import {t} from '../i18n.js';
-import {api, byId, generationURL, html, isReady, modelOf, refresh, rerender, runtimeLabel, seconds, state, time,
-  voiceOf} from '../lib.js';
+import {api, byId, generationURL, html, modelOf, refresh, rerender, runtimeLabel, seconds, state, time,
+  usable, voiceOf} from '../lib.js';
 import {read, write} from '../store.js';
 import {badge, button, emptyCard, facts, icon, input, item, link, notice, openDialog, pageHead, pairs, quote,
   syncChildren, textarea} from '../ui.js';
@@ -190,7 +190,7 @@ function bind() {
 
 function render(page) {
   root = page;
-  if (!state.models.some(isReady)) {
+  if (!state.models.some(usable)) {
     page.innerHTML = String(html`${pageHead(t('page.studio'))}${emptyCard(t('voices.noModels'), link(t('voices.goModels'), 'models'))}`);
     editor = null;
     return;

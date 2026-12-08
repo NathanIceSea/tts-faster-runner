@@ -47,12 +47,10 @@ SPEAKER_NAME = re.compile(r"[a-z0-9_]+\Z")
 
 @dataclass(frozen=True)
 class Framework:
-    """General compute layer an inference backend runs on. It decides which devices are usable."""
+    """General compute layer an inference backend runs on. It decides which kinds of device are usable."""
     id: str
     label: str
     devices: tuple[str, ...]
-    # Shown beside graphics cards this framework cannot use.
-    unusable_help: Text | None = None
 
 
 @dataclass(frozen=True)
@@ -75,11 +73,16 @@ class Backend:
     module: str
     install: str
     libraries: tuple[Library, ...]
+    # Compute capabilities of the graphics cards the installed build runs on; None leaves it to the framework,
+    # which reports the cards its own build supports.
+    capabilities: tuple[str, ...] | None = None
+    # What the machine needs for this backend; a machine without it is not offered the backend at all.
+    requires: Text | None = None
 
 
 FRAMEWORKS = {
     "ggml": Framework("ggml", "GGML", ("cuda",)),
-    "pytorch": Framework("pytorch", "PyTorch", ("cpu", "cuda"), Text("framework.pytorch.unusable")),
+    "pytorch": Framework("pytorch", "PyTorch", ("cpu", "cuda")),
 }
 NUMPY = Library("numpy", "NumPy", ("numpy",), "pip install numpy")
 SCIPY = Library("scipy", "SciPy", ("scipy",), "pip install scipy")
@@ -88,16 +91,45 @@ MISAKI_ZH = Library("misaki-zh", Text("library.misaki-zh"), ("jieba", "pypinyin"
 MISAKI_EN = Library("misaki-en", Text("library.misaki-en"), ("spacy", "num2words"), 'pip install "misaki[en]==0.9.4"', ("a", "b"))
 SPACY_EN = Library("en-core-web-sm", Text("library.en-core-web-sm"), ("en_core_web_sm",), "spacy download en_core_web_sm", ("a", "b"))
 BACKENDS = {
+    # The prebuilt wheel carries machine code for Turing (compute capability 7.5) only, the cards it was tuned
+    # and tested on. Newer cards would have to compile its kernels from PTX at first use, untested and slow.
     "qwentts": Backend("qwentts", "qwentts.cpp", "ggml", "realtimetts-qwen-native", "qwentts_cpp",
-                       'pip install "realtimetts-qwen-native[cuda12]==0.2.3"', (NUMPY, SCIPY)),
+                       'pip install "realtimetts-qwen-native[cuda12]==0.2.3"', (NUMPY, SCIPY),
+                       capabilities=("7.5",), requires=Text("backend.qwentts.requires")),
     "kokoro": Backend("kokoro", "kokoro", "pytorch", "kokoro", "kokoro", 'pip install "kokoro==0.9.4"',
                       (MISAKI, MISAKI_ZH, MISAKI_EN, SPACY_EN, NUMPY, SCIPY)),
 }
+# PyTorch's CUDA builds, newest first, each with the CUDA version the graphics driver must support. The newest
+# one the installed driver supports is offered. Each covers Turing (RTX 20) through Blackwell (RTX 50).
+TORCH_CUDA_BUILDS = (("13.4", "cu134"), ("13.2", "cu132"), ("13.0", "cu130"), ("12.8", "cu128"), ("12.6", "cu126"))
+TORCH_INDEX = "https://download.pytorch.org/whl/"
 
 
 def valid_device(backend, device):
     kinds = FRAMEWORKS[BACKENDS[backend].framework].devices
     return (device == "cpu" and "cpu" in kinds) or ("cuda" in kinds and bool(CUDA_DEVICE.fullmatch(device or "")))
+
+
+def usable_gpus(backend, gpus):
+    """The detected graphics cards a backend's build can run on, before its framework has been checked."""
+    spec = BACKENDS[backend]
+    if "cuda" not in FRAMEWORKS[spec.framework].devices:
+        return []
+    return [gpu for gpu in gpus if spec.capabilities is None or gpu.get("capability") in spec.capabilities]
+
+
+def supported(backend, gpus):
+    """Whether this machine can run a backend at all: on the CPU, or on one of its graphics cards."""
+    return "cpu" in FRAMEWORKS[BACKENDS[backend].framework].devices or bool(usable_gpus(backend, gpus))
+
+
+def _version(text):
+    return tuple(int(part) for part in re.findall(r"\d+", text or "")[:2])
+
+
+def torch_cuda_build(driver_cuda):
+    """The PyTorch CUDA build for a driver that supports this CUDA version, or None for a driver too old."""
+    return next((build for needs, build in TORCH_CUDA_BUILDS if _version(driver_cuda) >= _version(needs)), None)
 
 
 @dataclass(frozen=True)

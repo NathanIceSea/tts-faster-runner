@@ -85,6 +85,10 @@ export const voiceOf = id => byId(state.voices, id);
 export const sampleOf = id => byId(state.samples, id);
 export const READY = ['downloaded', 'specified'];
 export const isReady = model => Boolean(model) && READY.includes(model.status.state);
+// Backends this computer can run. The others are left out of every list; voices that use one say so.
+export const offered = id => Boolean(state.backends[id]) && state.backends[id].state !== 'unsupported';
+// A model that is ready and that this computer can run with one of its backends.
+export const usable = model => isReady(model) && model.backends.some(offered);
 export const sampleURL = id => '/admin/api/samples/' + encodeURIComponent(id) + '/audio';
 export const generationURL = id => '/admin/api/generations/' + encodeURIComponent(id) + '/audio';
 export const go = page => { location.hash = page; };
@@ -96,7 +100,7 @@ export const sourceLabel = value => tOr('source.' + value, value);
 export const modelState = value => tOr('modelState.' + value, value);
 export const backendState = value => tOr('backendState.' + value, value);
 export const libraryState = value => t(value === 'ready' ? 'libraryState.ready' : 'libraryState.missing');
-export const tone = value => ({ready: 'ok', unavailable: 'bad', missing: 'bad'})[value] ?? 'warn';
+export const tone = value => ({ready: 'ok', unavailable: 'bad', missing: 'bad', unsupported: 'bad'})[value] ?? 'warn';
 
 export const deviceLabel = device => device.id === 'cpu' ? device.name : device.name + ' (' + device.id + ')';
 

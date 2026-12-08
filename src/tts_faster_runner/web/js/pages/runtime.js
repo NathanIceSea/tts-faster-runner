@@ -1,8 +1,10 @@
 // 运行环境: inference backends, the frameworks under them, their libraries and the devices. Detected, never installed.
+// Only what this computer can run is listed: a backend its cards do not support is left out with its framework
+// and libraries.
 
 import {t} from '../i18n.js';
-import {api, backendState, deviceLabel, html, isReady, join, libraryState, refresh, state, tone} from '../lib.js';
-import {badge, button, chip, command, emptyCard, facts, help, item, list, pageHead, section} from '../ui.js';
+import {api, backendState, deviceLabel, html, isReady, join, libraryState, offered, refresh, state, tone} from '../lib.js';
+import {badge, button, chip, emptyCard, facts, installCommands, item, list, pageHead, section} from '../ui.js';
 
 // Language labels come from the models, since each model names its own language values.
 function languageName(backendId, value) {
@@ -17,7 +19,7 @@ const stateBadge = value => badge(backendState(value), tone(value));
 const libraryBadge = value => badge(libraryState(value), tone(value));
 
 function render(root) {
-  const backends = Object.entries(state.backends);
+  const backends = Object.entries(state.backends).filter(([id]) => offered(id));
   // Name the Python only when backends run in different ones.
   const several = new Set(backends.map(([, backend]) => backend.python).filter(Boolean)).size > 1;
   const python = backend => several && backend.python ? t('runtime.python', {python: backend.python}) : '';
@@ -33,7 +35,7 @@ function render(root) {
         t('runtime.framework', {label: framework.label + (framework.build ? ' (' + framework.build + ')' : '')}),
         t('runtime.modelsReady', {total: models.length, ready: models.filter(isReady).length}),
         python(backend), backend.message],
-      body: backend.install && command(backend.install),
+      body: installCommands('backend:' + id, backend.install ? [{command: backend.install}] : []),
     });
   });
 
@@ -41,29 +43,30 @@ function render(root) {
   const libraries = new Map();
   for (const [id, backend] of backends) {
     const frameworkKey = backend.framework.id + '|' + backend.python;
-    if (!frameworks.has(frameworkKey)) frameworks.set(frameworkKey, {...backend.framework, backend, users: []});
+    if (!frameworks.has(frameworkKey)) frameworks.set(frameworkKey, {...backend.framework, key: frameworkKey, backend, users: []});
     frameworks.get(frameworkKey).users.push(backend.label);
     for (const library of backend.libraries) {
       const key = library.id + '|' + backend.python;
-      if (!libraries.has(key)) libraries.set(key, {...library, backend, users: []});
+      if (!libraries.has(key)) libraries.set(key, {...library, key, backend, users: []});
       libraries.get(key).users.push(html`${backend.label} ${library.languages.length ?
         library.languages.map(value => chip(languageName(id, value))) : chip(t('runtime.required'))}`);
     }
   }
 
+  // Cards the backend's build supports but this framework install cannot reach, and the install commands the
+  // service offers, each named by what it installs.
   const frameworkItems = [...frameworks.values()].map(framework => {
-    // Graphics cards the machine has but this framework build cannot reach.
-    const usable = new Set(framework.devices.map(device => device.id));
-    const unusable = framework.state === 'ready' ? (state.hardware.gpus ?? []).filter(gpu => !usable.has(gpu.id)) : [];
-    const unusableHelp = framework.unusable_help;
+    const unusable = framework.unusable ?? [];
+    const installs = framework.install ?? [];
     return item({
       title: framework.label,
       badges: stateBadge(framework.state),
       meta: [facts([framework.version && t('runtime.version', {version: framework.version}), framework.build]),
         framework.devices.length > 0 && t('runtime.availableDevices', {devices: framework.devices.map(deviceLabel).join(sep)}),
-        unusable.length > 0 && html`${t('runtime.unavailableDevices', {devices: unusable.map(deviceLabel).join(sep)})}${unusableHelp &&
-          help(unusableHelp)}`,
+        unusable.length > 0 && t('runtime.unavailableDevices', {devices: unusable.map(deviceLabel).join(sep)}),
+        unusable.length > 0 && framework.unusable_reason,
         join(framework.users, ', '), python(framework.backend), framework.message],
+      body: installCommands('framework:' + framework.key, installs),
     });
   });
 
@@ -72,31 +75,32 @@ function render(root) {
     badges: libraryBadge(library.state),
     meta: [library.version, join(library.users, ', '), python(library.backend),
       library.state !== 'ready' && t('runtime.missingModules', {modules: library.missing.join(sep)})],
-    body: library.state !== 'ready' && command(library.install),
+    body: library.state !== 'ready' && installCommands('library:' + library.key, [{command: library.install}]),
   }));
 
+  // Every entry is a real device: the CPU, and each NVIDIA card with its driver and CUDA version on the card's own
+  // line. What was not found is said below the list, not listed as a device.
   const hardware = state.hardware;
   let devices;
   if (hardware.state === 'checking') {
-    devices = [item({title: t('runtime.checking')})];
+    devices = emptyCard(t('runtime.checking'));
   } else {
-    devices = [item({title: 'CPU', meta: [facts([hardware.cpu?.name,
-      hardware.cpu?.threads && t('runtime.threads', {count: hardware.cpu.threads})])]})];
-    if (hardware.gpus?.length) {
-      devices.push(...hardware.gpus.map(gpu => item({title: gpu.name,
-        meta: [facts([gpu.id, gpu.memory && t('runtime.vram', {gb: gpu.memory})])]})));
-      devices.push(item({title: t('runtime.nvidiaDriver'),
-        meta: [facts([hardware.driver, hardware.cuda && t('runtime.cudaSupport', {cuda: hardware.cuda})])]}));
-    } else {
-      devices.push(item({title: t('runtime.gpu'), meta: [t('runtime.noGpu')]}));
-    }
+    const gpus = hardware.gpus ?? [];
+    const note = hardware.state === 'unavailable' ? hardware.message : gpus.length ? '' : t('runtime.noGpu');
+    devices = html`${list([
+      item({title: 'CPU', meta: [facts([hardware.cpu?.name,
+        hardware.cpu?.threads && t('runtime.threads', {count: hardware.cpu.threads})])]}),
+      ...gpus.map(gpu => item({title: gpu.name, meta: [facts([gpu.id, gpu.memory && t('runtime.vram', {gb: gpu.memory}),
+        gpu.capability && t('runtime.capability', {value: gpu.capability}),
+        gpu.driver && t('runtime.driver', {version: gpu.driver}), gpu.cuda && 'CUDA ' + gpu.cuda])]})),
+    ])}${note && html`<p class="hint section-note">${note}</p>`}`;
   }
 
   root.innerHTML = String(html`${pageHead(t('page.runtime'), button(t('runtime.detect'), 'runtime-detect'))}
     ${section(t('runtime.backends'), list(backendItems))}
     ${section(t('runtime.frameworks'), list(frameworkItems))}
     ${section(t('runtime.libraries'), libraryItems.length ? list(libraryItems) : emptyCard(t('runtime.checking')))}
-    ${section(t('runtime.devices'), list(devices))}`);
+    ${section(t('runtime.devices'), devices)}`);
 }
 
 export default {

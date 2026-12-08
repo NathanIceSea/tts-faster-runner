@@ -124,3 +124,7 @@ git push origin v0.2.0
 ```
 
 CI 的检查通过后，这次构建的 wheel 和 sdist 发布为同名的 GitHub Release，发布说明由提交记录生成。标签与 `pyproject.toml` 里的版本不一致时不发布。
+
+## 许可证
+
+本项目以 [MIT 许可证](LICENSE) 发布。推理后端、依赖库和模型权重不随本项目分发，使用时遵循各自的许可证。

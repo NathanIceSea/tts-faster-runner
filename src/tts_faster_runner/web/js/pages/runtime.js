@@ -1,6 +1,7 @@
 // 运行环境: inference backends, the frameworks under them, their libraries and the devices. Detected, never installed.
 
-import {BACKEND_STATES, api, deviceLabel, html, isReady, join, refresh, state, tone} from '../lib.js';
+import {t} from '../i18n.js';
+import {api, backendState, deviceLabel, html, isReady, join, libraryState, refresh, state, tone} from '../lib.js';
 import {badge, button, chip, command, emptyCard, facts, help, item, list, pageHead, section} from '../ui.js';
 
 // Language labels come from the models, since each model names its own language values.
@@ -12,14 +13,15 @@ function languageName(backendId, value) {
   return value;
 }
 
-const stateBadge = value => badge(BACKEND_STATES[value], tone(value));
-const libraryBadge = value => badge(value === 'ready' ? '已安装' : '缺失', tone(value));
+const stateBadge = value => badge(backendState(value), tone(value));
+const libraryBadge = value => badge(libraryState(value), tone(value));
 
 function render(root) {
   const backends = Object.entries(state.backends);
   // Name the Python only when backends run in different ones.
   const several = new Set(backends.map(([, backend]) => backend.python).filter(Boolean)).size > 1;
-  const python = backend => several && backend.python ? '运行于 ' + backend.python : '';
+  const python = backend => several && backend.python ? t('runtime.python', {python: backend.python}) : '';
+  const sep = t('common.listSep');
 
   const backendItems = backends.map(([id, backend]) => {
     const models = state.models.filter(model => model.backends.includes(id));
@@ -27,9 +29,9 @@ function render(root) {
     return item({
       title: backend.label,
       badges: stateBadge(backend.state),
-      meta: [backend.version && '版本 ' + backend.version,
-        '运行框架：' + framework.label + (framework.build ? ' (' + framework.build + ')' : ''),
-        '可运行 ' + models.length + ' 个模型，其中 ' + models.filter(isReady).length + ' 个已就绪',
+      meta: [backend.version && t('runtime.version', {version: backend.version}),
+        t('runtime.framework', {label: framework.label + (framework.build ? ' (' + framework.build + ')' : '')}),
+        t('runtime.modelsReady', {total: models.length, ready: models.filter(isReady).length}),
         python(backend), backend.message],
       body: backend.install && command(backend.install),
     });
@@ -45,7 +47,7 @@ function render(root) {
       const key = library.id + '|' + backend.python;
       if (!libraries.has(key)) libraries.set(key, {...library, backend, users: []});
       libraries.get(key).users.push(html`${backend.label} ${library.languages.length ?
-        library.languages.map(value => chip(languageName(id, value))) : chip('必需')}`);
+        library.languages.map(value => chip(languageName(id, value))) : chip(t('runtime.required'))}`);
     }
   }
 
@@ -53,13 +55,14 @@ function render(root) {
     // Graphics cards the machine has but this framework build cannot reach.
     const usable = new Set(framework.devices.map(device => device.id));
     const unusable = framework.state === 'ready' ? (state.hardware.gpus ?? []).filter(gpu => !usable.has(gpu.id)) : [];
+    const unusableHelp = framework.unusable_help;
     return item({
       title: framework.label,
       badges: stateBadge(framework.state),
-      meta: [facts([framework.version && '版本 ' + framework.version, framework.build]),
-        framework.devices.length > 0 && '可用设备：' + framework.devices.map(deviceLabel).join('、'),
-        unusable.length > 0 && html`不可用设备：${unusable.map(deviceLabel).join('、')}${framework.unusable_help &&
-          help(framework.unusable_help)}`,
+      meta: [facts([framework.version && t('runtime.version', {version: framework.version}), framework.build]),
+        framework.devices.length > 0 && t('runtime.availableDevices', {devices: framework.devices.map(deviceLabel).join(sep)}),
+        unusable.length > 0 && html`${t('runtime.unavailableDevices', {devices: unusable.map(deviceLabel).join(sep)})}${unusableHelp &&
+          help(unusableHelp)}`,
         join(framework.users, ', '), python(framework.backend), framework.message],
     });
   });
@@ -68,34 +71,36 @@ function render(root) {
     title: library.label,
     badges: libraryBadge(library.state),
     meta: [library.version, join(library.users, ', '), python(library.backend),
-      library.state !== 'ready' && '缺少模块：' + library.missing.join('、')],
+      library.state !== 'ready' && t('runtime.missingModules', {modules: library.missing.join(sep)})],
     body: library.state !== 'ready' && command(library.install),
   }));
 
   const hardware = state.hardware;
   let devices;
   if (hardware.state === 'checking') {
-    devices = [item({title: '正在检测…'})];
+    devices = [item({title: t('runtime.checking')})];
   } else {
-    devices = [item({title: 'CPU', meta: [facts([hardware.cpu?.name, hardware.cpu?.threads && hardware.cpu.threads + ' 线程'])]})];
+    devices = [item({title: 'CPU', meta: [facts([hardware.cpu?.name,
+      hardware.cpu?.threads && t('runtime.threads', {count: hardware.cpu.threads})])]})];
     if (hardware.gpus?.length) {
       devices.push(...hardware.gpus.map(gpu => item({title: gpu.name,
-        meta: [facts([gpu.id, gpu.memory && gpu.memory + ' GB 显存'])]})));
-      devices.push(item({title: 'NVIDIA 驱动', meta: [facts([hardware.driver, hardware.cuda && '支持 CUDA ' + hardware.cuda])]}));
+        meta: [facts([gpu.id, gpu.memory && t('runtime.vram', {gb: gpu.memory})])]})));
+      devices.push(item({title: t('runtime.nvidiaDriver'),
+        meta: [facts([hardware.driver, hardware.cuda && t('runtime.cudaSupport', {cuda: hardware.cuda})])]}));
     } else {
-      devices.push(item({title: '显卡', meta: ['没有检测到 NVIDIA 显卡']}));
+      devices.push(item({title: t('runtime.gpu'), meta: [t('runtime.noGpu')]}));
     }
   }
 
-  root.innerHTML = String(html`${pageHead('运行环境', button('重新检测', 'runtime-detect'))}
-    ${section('推理后端', list(backendItems))}
-    ${section('运行框架', list(frameworkItems))}
-    ${section('依赖库', libraryItems.length ? list(libraryItems) : emptyCard('正在检测…'))}
-    ${section('设备', list(devices))}`);
+  root.innerHTML = String(html`${pageHead(t('page.runtime'), button(t('runtime.detect'), 'runtime-detect'))}
+    ${section(t('runtime.backends'), list(backendItems))}
+    ${section(t('runtime.frameworks'), list(frameworkItems))}
+    ${section(t('runtime.libraries'), libraryItems.length ? list(libraryItems) : emptyCard(t('runtime.checking')))}
+    ${section(t('runtime.devices'), list(devices))}`);
 }
 
 export default {
-  title: '运行环境',
+  title: () => t('page.runtime'),
   icon: 'runtime',
   live: true,
   render,

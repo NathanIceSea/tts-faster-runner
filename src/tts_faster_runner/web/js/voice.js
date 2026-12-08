@@ -2,8 +2,9 @@
 // A saved voice is a named configuration; the studio tunes one before (or without) saving it.
 // The editor here is the one form for both.
 
-import {BACKEND_STATES, SOURCES, api, deviceLabel, html, isReady, join, modelOf, sampleOf,
-  sampleURL, seconds, state} from './lib.js';
+import {t} from './i18n.js';
+import {api, backendState, deviceLabel, html, isReady, join, modelOf, sampleOf, sampleURL, seconds,
+  sourceLabel, state} from './lib.js';
 import {checkbox, copyButton, facts, fieldset, help, input, link, notice, openDialog, quote, select,
   textarea} from './ui.js';
 
@@ -32,18 +33,37 @@ export function sameConfig(one, other) {
   return key(one) === key(other);
 }
 
-// Descriptions
+// Descriptions. Names come from the model as the service sends them, in the page's language; stored
+// configurations hold only values, so they read the same in either language.
+
+const optionText = (param, value) => param.options.find(option => option.value === value)?.label ?? value;
+const speakerText = (model, value) => model.speakers.find(speaker => speaker.value === value)?.label ?? value;
 
 export function paramText(model, param, value) {
   if (empty(value)) return '';
-  if (param.kind === 'choice') return param.options.find(option => option.value === value)?.label ?? value;
-  if (param.kind === 'speaker') return model.speakers.find(speaker => speaker.value === value)?.label ?? value;
-  if (param.kind === 'sample') return '参考音「' + (sampleOf(value)?.name ?? '已删除') + '」';
+  if (param.kind === 'choice') return optionText(param, value);
+  if (param.kind === 'speaker') return speakerText(model, value);
+  if (param.kind === 'sample') return t('voice.sampleRef', {name: sampleOf(value)?.name ?? t('voice.sampleDeleted')});
   if (param.kind === 'flag') return param.label;
-  return '“' + (value.length > 40 ? value.slice(0, 40) + '…' : value) + '”';
+  return t('voice.quote', {text: value.length > 40 ? value.slice(0, 40) + '…' : value});
 }
 
 export const paramsSummary = (model, params) => facts(model.params.map(param => paramText(model, param, params[param.key])));
+
+// Label-value pairs for the configuration a generation or a generated sample was rendered with. The reference
+// audio is named as it was then; the sample may have been renamed or deleted since.
+export function configPairs(entry) {
+  const model = modelOf(entry?.model_id);
+  if (!model || !entry.params) return [];
+  return model.params.map(param => {
+    const value = entry.params[param.key];
+    if (empty(value)) return null;
+    const text = param.kind === 'choice' ? optionText(param, value) : param.kind === 'speaker' ? speakerText(model, value) :
+      param.kind === 'sample' ? entry.sample_name ?? sampleOf(value)?.name ?? t('voice.sampleDeleted') :
+        param.kind === 'flag' ? t('common.yes') : value;
+    return [param.label, text];
+  }).filter(Boolean);
+}
 
 // Compatibility between two models: keep the values the new model still accepts; the rest go back to defaults.
 
@@ -70,14 +90,21 @@ function carry(params, model) {
 
 function backendLabel(id) {
   const backend = state.backends[id];
-  return (backend?.label ?? id) + (backend?.state === 'ready' ? '' : '（' + BACKEND_STATES[backend?.state ?? 'checking'] + '）');
+  const label = backend?.label ?? id;
+  return backend?.state === 'ready' ? label : t('voice.backendState', {label, state: backendState(backend?.state ?? 'checking')});
 }
 
 // A language whose libraries are missing stays listed but can only be kept, not newly picked.
+// The backend names the missing library by id.
 function choiceOptions(param, backendId, current) {
-  const blocked = param.key === 'language' ? state.backends[backendId]?.unavailable_languages ?? {} : {};
-  return param.options.map(option => blocked[option.value] ? {...option, label: option.label + '（需要 ' +
-    blocked[option.value] + '）', disabled: option.value !== current} : option);
+  const backend = state.backends[backendId];
+  const blocked = param.key === 'language' ? backend?.unavailable_languages ?? {} : {};
+  return param.options.map(option => {
+    const id = blocked[option.value];
+    if (!id) return option;
+    const library = backend.libraries.find(entry => entry.id === id)?.label ?? id;
+    return {...option, label: t('voice.optionRequires', {label: option.label, library}), disabled: option.value !== current};
+  });
 }
 
 const speakersFor = (model, language) => model.speakers.filter(speaker => !speaker.language || speaker.language === language);
@@ -114,22 +141,23 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
   host.className = 'voice-form';
   container.replaceChildren(host);
   host.innerHTML = String(html`
-    ${basics && fieldset('基本信息', html`
-      ${input('name', '名称', config.name, {required: true, maxlength: 100, autocomplete: 'off'})}
+    ${basics && fieldset(t('voice.sectionBasic'), html`
+      ${input('name', t('voice.name'), config.name, {required: true, maxlength: 100, autocomplete: 'off'})}
       ${voiceId && html`<div class="field"><span class="label">ID</span>
-        <span class="id-line"><code>${voiceId}</code>${copyButton(voiceId, '复制 ID')}</span></div>`}`)}
-    ${fieldset('模型与运行环境', html`
+        <span class="id-line"><code>${voiceId}</code>${copyButton(voiceId, t('common.copyId'))}</span></div>`}`)}
+    ${fieldset(t('voice.sectionRuntime'), html`
       <div data-part="model"></div>
       <div class="grid-2" data-part="runtime"></div>
       <p class="hint" data-part="runtime-hint" hidden></p>`)}
-    ${fieldset('声音参数', html`
+    ${fieldset(t('voice.sectionParams'), html`
       <div class="form-stack" data-part="params"></div>`)}`);
   const part = name => host.querySelector('[data-part="' + name + '"]');
 
   function drawModel() {
-    const options = state.models.map(model => ({value: model.id, label: model.name + (isReady(model) ? '' : '（未就绪）'),
+    const options = state.models.map(model => ({value: model.id,
+      label: isReady(model) ? model.name : t('voice.modelNotReady', {name: model.name}),
       disabled: !isReady(model) && model.id !== config.model_id}));
-    part('model').innerHTML = String(select('model_id', '模型', options, config.model_id, {required: true}));
+    part('model').innerHTML = String(select('model_id', t('voice.model'), options, config.model_id, {required: true}));
   }
 
   function drawRuntime() {
@@ -139,15 +167,16 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
     const devices = backend?.state === 'ready' ? backend.devices : [];
     const options = devices.map(device => ({value: device.id, label: deviceLabel(device)}));
     if (config.runtime.device && !devices.some(device => device.id === config.runtime.device)) {
-      options.push({value: config.runtime.device, label: config.runtime.device + (backend?.state === 'ready' ? '（未检测到）' : '')});
+      options.push({value: config.runtime.device,
+        label: backend?.state === 'ready' ? t('voice.deviceMissing', {device: config.runtime.device}) : config.runtime.device});
     }
     if (!config.runtime.device) config.runtime.device = (devices.find(device => device.id === 'cpu') ?? devices[0])?.id ?? '';
     part('runtime').innerHTML = String(html`
-      ${select('backend', '推理后端', model.backends.map(id => ({value: id, label: backendLabel(id)})), config.runtime.backend)}
-      ${select('device', '设备', options.length ? options : [{value: '', label: '没有可用的设备', disabled: true}],
+      ${select('backend', t('voice.backend'), model.backends.map(id => ({value: id, label: backendLabel(id)})), config.runtime.backend)}
+      ${select('device', t('voice.device'), options.length ? options : [{value: '', label: t('voice.noDevices'), disabled: true}],
         config.runtime.device, {required: true})}`);
-    const hint = backend?.state === 'checking' ? html`正在检测运行环境…` : backend?.state === 'unavailable' ?
-      html`${backend.label} 不可用：${backend.message}，详情见${link('「运行环境」', 'runtime')}` : '';
+    const hint = backend?.state === 'checking' ? html`${t('voice.checkingRuntime')}` : backend?.state === 'unavailable' ?
+      html`${t('voice.backendUnavailable', {label: backend.label, message: backend.message})}${link(t('voice.runtimeLink'), 'runtime')}` : '';
     part('runtime-hint').innerHTML = String(hint);
     part('runtime-hint').hidden = !hint;
   }
@@ -160,20 +189,20 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
     }
     if (param.kind === 'speaker') {
       const speakers = speakersFor(model, config.params.language);
-      return select(param.key, label, speakers.length ? speakers : [{value: '', label: '这个语言没有可用的音色', disabled: true}],
+      return select(param.key, label, speakers.length ? speakers : [{value: '', label: t('voice.noSpeakers'), disabled: true}],
         value, {required: true});
     }
     if (param.kind === 'text') {
-      return textarea(param.key, param.required ? label : html`${label}（可选）`, value,
-        {maxlength: 4096, rows: 3, placeholder: param.placeholder, required: param.required});
+      return textarea(param.key, param.required ? label : html`${label}${t('common.optionalSuffix')}`, value,
+        {maxlength: 4096, rows: 3, placeholder: param.placeholder || null, required: param.required});
     }
     if (param.kind === 'flag') return checkbox(param.key, label, value);
     if (!state.samples.length) {
       return html`<div class="field"><span class="label">${label}</span>
-        <div class="callout">样本库还没有样本，${link('前往「样本库」', 'samples')}</div></div>`;
+        <div class="callout">${t('voice.noSamples')}${link(t('voice.goSamples'), 'samples')}</div></div>`;
     }
-    const options = [{value: '', label: '选择样本…', disabled: true}, ...state.samples.map(sample =>
-      ({value: sample.id, label: [sample.name, seconds(sample.duration), SOURCES[sample.source]].join(' · ')}))];
+    const options = [{value: '', label: t('voice.selectSample'), disabled: true}, ...state.samples.map(sample =>
+      ({value: sample.id, label: [sample.name, seconds(sample.duration), sourceLabel(sample.source)].join(' · ')}))];
     return html`${select(param.key, label, options, value, {required: true})}<div class="sample-preview" data-part="sample"></div>`;
   }
 
@@ -182,7 +211,7 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
     if (!target) return;
     const sample = sampleOf(config.params.sample_id);
     target.innerHTML = sample ? String(html`<audio controls preload="none" src="${sampleURL(sample.id)}"></audio>
-      ${sample.transcript ? quote(sample.transcript) : html`<p class="hint warn">这份样本没有逐字稿</p>`}`) : '';
+      ${sample.transcript ? quote(sample.transcript) : html`<p class="hint warn">${t('voice.noTranscript')}</p>`}`) : '';
   }
 
   function drawParams() {
@@ -235,13 +264,13 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
 // A configuration (from the studio or a generated sample) becomes a voice; the name is asked for here.
 export function saveAsVoice(config, {name = '', saved = () => {}} = {}) {
   openDialog({
-    title: '另存为新语音',
-    content: input('name', '名称', name, {required: true, maxlength: 100, autocomplete: 'off'}),
+    title: t('voice.saveAsTitle'),
+    content: input('name', t('voice.name'), name, {required: true, maxlength: 100, autocomplete: 'off'}),
     submit: async data => {
       const voice = await api('voices', 'POST', {name: data.get('name'), model_id: config.model_id,
         runtime: config.runtime, params: config.params});
       saved(voice);
-      return '已保存为语音「' + voice.name + '」';
+      return t('voice.savedAs', {name: voice.name});
     },
   });
 }
@@ -250,13 +279,14 @@ export function saveAsVoice(config, {name = '', saved = () => {}} = {}) {
 export function openVoiceDialog({voice = null, preset = null} = {}) {
   const config = voice ? configOf(voice) : preset?.runtime ? structuredClone(preset) : blankConfig(preset ?? {});
   if (!config || !modelOf(config.model_id)) {
-    notice('先在「模型」准备一个模型。', true);
+    notice(t('voice.needModel'), true);
     return;
   }
-  const {body} = openDialog({title: voice ? '编辑语音' : '新建语音', content: '', wide: true, label: voice ? '保存' : '创建',
+  const {body} = openDialog({title: voice ? t('voice.editTitle') : t('voice.newTitle'), content: '', wide: true,
+    label: voice ? t('common.save') : t('common.create'),
     submit: async () => {
       await api(voice ? 'voices/' + voice.id : 'voices', voice ? 'PUT' : 'POST', config);
-      return voice ? '已保存' : '已创建语音';
+      return voice ? t('common.saved') : t('voice.created');
     }});
   voiceEditor(body, config, {voiceId: voice?.id});
 }

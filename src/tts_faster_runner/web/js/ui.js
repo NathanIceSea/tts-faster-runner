@@ -1,5 +1,6 @@
 // Page building blocks. Every page is assembled from these, so the same thing always looks the same.
 
+import {t} from './i18n.js';
 import {Html, api, attrs, html, join, refresh} from './lib.js';
 
 // Icons: 24-unit strokes drawn in the current text colour.
@@ -13,9 +14,9 @@ const ICONS = {
   status: 'M3 12h4l3-7 4 14 3-7h4',
   play: 'M8 5.5v13l10.5-6.5z',
   copy: 'M9 9h10v10H9zM5 15V5h10',
-  system: 'M4 5h16v11H4zM9 20h6M12 16v4',
   light: 'M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM12 2.5v2M12 19.5v2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M2.5 12h2M19.5 12h2M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4',
   dark: 'M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10z',
+  auto: 'M4 5h16v11H4zM9 20h6M12 16v4',
 };
 
 export const icon = name => new Html('<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="' +
@@ -34,7 +35,7 @@ export const link = (label, page) => html`<a class="link" href="#${page}">${labe
 export const badge = (label, tone = '') => html`<span class="badge ${tone}">${label}</span>`;
 export const chip = (label, tone = '') => html`<span class="chip ${tone}">${label}</span>`;
 export const help = text => html`<span class="help" tabindex="0" title="${text}" aria-label="${text}">?</span>`;
-export const copyButton = (value, title = '复制') => button('', 'copy', {id: value, small: true, glyph: 'copy', title});
+export const copyButton = (value, title = t('common.copy')) => button('', 'copy', {id: value, small: true, glyph: 'copy', title});
 
 // Layout
 
@@ -49,7 +50,7 @@ export function section(title, content, actions = '') {
 
 export const card = content => html`<div class="card">${content}</div>`;
 export const emptyCard = (...lines) => html`<div class="card empty">${lines.map(line => html`<p>${line}</p>`)}</div>`;
-export const list = items => items.length ? html`<div class="card list">${items}</div>` : emptyCard('无');
+export const list = items => items.length ? html`<div class="card list">${items}</div>` : emptyCard(t('common.none'));
 
 // One entry of a list: title row with badges, meta lines beside the actions, then a full-width body.
 export function item({title, badges = [], meta = [], body = '', actions = '', key = ''}) {
@@ -80,7 +81,7 @@ function field(label, control, {hint = ''} = {}) {
 
 // options: [{value, label, disabled}]
 export function select(name, label, options, value, extra = {}) {
-  const choices = options.length ? options : [{value: '', label: '暂无可选项', disabled: true}];
+  const choices = options.length ? options : [{value: '', label: t('common.noOptions'), disabled: true}];
   return field(label, html`<select${attrs({name, ...extra})}>${choices.map(option => html`<option${attrs({
     value: option.value, selected: option.value === value, disabled: Boolean(option.disabled)})}>${option.label}</option>`)}</select>`);
 }
@@ -107,15 +108,29 @@ export function notice(message, bad = false) {
   noticeTimer = setTimeout(() => { node.hidden = true; }, 5000);
 }
 
+export function clearNotice() {
+  clearTimeout(noticeTimer);
+  document.querySelector('#notice').hidden = true;
+}
+
 // Dialog: one at a time. submit(data) returns the toast text, or false to keep the dialog open.
 
 const dialog = document.querySelector('#dialog');
 const form = document.querySelector('#dialog-form');
 const body = document.querySelector('#dialog-body');
+const closeButton = document.querySelector('#dialog-close');
 const submitButton = document.querySelector('#dialog-submit');
 const cancelButton = document.querySelector('#dialog-cancel');
 const errorBox = document.querySelector('#dialog-error');
 let current = null;
+
+// Static dialog controls live in index.html; keep their text in step with the chosen language.
+export function syncDialogLabels() {
+  closeButton.setAttribute('aria-label', t('common.close'));
+  cancelButton.textContent = t('common.cancel');
+  if (!dialog.open) submitButton.textContent = t('common.save');
+}
+syncDialogLabels();
 
 // Clearing the body also stops any audio in it.
 function finish() {
@@ -125,15 +140,16 @@ function finish() {
   closed?.onClose?.();
 }
 
-export function openDialog({title, content, submit = null, label = '保存', wide = false, danger = false, onClose = null}) {
+export function openDialog({title, content, submit = null, label = t('common.save'), wide = false, danger = false, onClose = null}) {
   if (dialog.open) {
     dialog.close();
     finish();
   }
+  syncDialogLabels();
   document.querySelector('#dialog-title').textContent = title;
   body.innerHTML = String(content);
   errorBox.hidden = true;
-  submitButton.textContent = submit ? label : '关闭';
+  submitButton.textContent = submit ? label : t('common.close');
   submitButton.disabled = false;
   submitButton.classList.toggle('danger-fill', danger);
   cancelButton.hidden = !submit;
@@ -151,37 +167,43 @@ export function showError(message) {
   errorBox.hidden = false;
 }
 
+// A submission belongs to the dialog it came from. When that dialog has been closed or replaced by the time the
+// request ends, the result no longer touches the dialog on screen.
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (submitButton.disabled) return;
-  if (!current?.submit) {
+  const mine = current;
+  if (!mine?.submit) {
     dialog.close();
     return;
   }
   submitButton.disabled = true;
   errorBox.hidden = true;
+  let message;
   try {
-    const message = await current.submit(new FormData(form));
-    if (message === false) return;
-    dialog.close();
-    await refresh();
-    notice(message || '已保存');
+    message = await mine.submit(new FormData(form));
   } catch (error) {
-    showError(error.message);
+    if (current === mine) showError(error.message);
+    return;
   } finally {
-    submitButton.disabled = false;
+    if (current === mine) submitButton.disabled = false;
   }
+  if (message === false) return;
+  if (current === mine) dialog.close();
+  notice(message || t('common.saved'));
+  // The action is done; a failed refresh afterwards is reported on its own.
+  refresh().catch(error => notice(error.message, true));
 });
 
 // The close event arrives later; by then another dialog may already be open, and that one stays.
 dialog.addEventListener('close', () => {
   if (!dialog.open) finish();
 });
-document.querySelector('#dialog-close').addEventListener('click', () => dialog.close());
+closeButton.addEventListener('click', () => dialog.close());
 cancelButton.addEventListener('click', () => dialog.close());
 
 // Confirm in the page's own dialog: embedded browsers may suppress window.confirm and answer "cancel".
-export function confirmDelete({title, question, path, done, label = '删除'}) {
+export function confirmDelete({title, question, path, done, label = t('common.delete')}) {
   openDialog({title, content: html`<p class="confirm">${question}</p>`, label, danger: true, submit: async () => {
     await api(path, 'DELETE');
     return done;

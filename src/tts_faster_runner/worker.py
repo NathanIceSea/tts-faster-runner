@@ -1,19 +1,22 @@
 """Run model code in a subprocess with a separate diagnostic log."""
 from functools import lru_cache
+import importlib.util
 from pathlib import Path
 import os
 import socket
 import sys
 import traceback
+from types import SimpleNamespace
 
 from . import ipc
 from .database import RunnerError
+from .messages import Joined, Text, describe, dump
 
 
 class Qwen:
     def __init__(self, model, paths, device):
         if not device.startswith("cuda:"):
-            raise RunnerError("qwentts.cpp 只能使用 CUDA 显卡。", "runtime_unavailable", 503)
+            raise RunnerError(Text("error.qwenNeedsCuda"), "runtime_unavailable", 503)
         os.environ["GGML_BACKEND"] = "CUDA" + device.split(":", 1)[1]
         from qwentts_cpp import QwenTTS
         self.runtime = QwenTTS(paths["talker"], paths["codec"], clamp_fp16=True)
@@ -44,10 +47,11 @@ class Kokoro:
         import torch
         from kokoro import KModel
         if device.startswith("cuda:") and not torch.cuda.is_available():
-            raise RunnerError("PyTorch 无法使用所选 CUDA 设备。", "runtime_unavailable", 503)
+            raise RunnerError(Text("error.torchNoCuda"), "runtime_unavailable", 503)
         self.spec, self.voices = model, Path(paths["voices"])
         self.model = KModel(repo_id=model.repo, config=paths["config"], model=paths["weights"]).to(device).eval()
         self.pipelines = {}
+        self.english = None
 
     def pipeline(self, language):
         from kokoro import KPipeline
@@ -59,9 +63,23 @@ class Kokoro:
         return self.pipelines[language]
 
     def english_phonemes(self, text):
-        pipeline = self.pipeline("a")
-        phonemes, tokens = pipeline.g2p(text)
-        return pipeline.tokens_to_ps(tokens) if tokens else phonemes
+        """English inside Mandarin text (v1.1-zh). misaki's English G2P needs the spaCy English model, which misaki
+        would download on its own when missing; the service never installs anything, so without the model the
+        English is read with espeak, and without espeak it is left out."""
+        if self.english is None:
+            self.english = self.english_reader()
+        return self.english(text)
+
+    def english_reader(self):
+        if importlib.util.find_spec("en_core_web_sm") is not None:
+            pipeline = self.pipeline("a")
+            return lambda text: token_phonemes(*pipeline.g2p(text))
+        try:
+            from misaki.espeak import EspeakFallback
+            espeak = EspeakFallback(british=False)
+        except Exception:
+            return lambda text: ""
+        return lambda text: espeak(SimpleNamespace(text=text))[0] or ""
 
     def render(self, text, params, sample, seed):
         import numpy as np
@@ -75,16 +93,16 @@ class Kokoro:
 
         def render_segment(segment):
             phonemes, tokens = pipeline.g2p(segment)
-            if language != "z" and tokens:
-                phonemes = pipeline.tokens_to_ps(tokens)
+            if language != "z":
+                phonemes = token_phonemes(phonemes, tokens)
             if not phonemes:
-                raise ValueError("该段文字没有可用的音素。")
+                raise RunnerError(Text("error.noPhonemes"), "generation_failed", 502)
             if len(phonemes) <= min(510, self.model.context_length - 2):
                 with torch.inference_mode():
                     result = KPipeline.infer(self.model, phonemes, pack, 1.0)
                 return result.audio.detach().cpu().numpy()
             if len(segment) < 2:
-                raise ValueError("该段文字超过 Kokoro 的音素容量。")
+                raise RunnerError(Text("error.tooManyPhonemes"), "generation_failed", 502)
             return np.concatenate([render_segment(part) for part in plan_text(segment, max(1, len(segment) // 2))])
 
         audio = render_segment(text)
@@ -94,6 +112,14 @@ class Kokoro:
             stop = min(len(audio), active[-1] + 1200)
             audio = audio[start:stop]
         return audio, 24000
+
+
+def token_phonemes(phonemes, tokens):
+    """Phonemes from misaki's English tokens. Words neither the lexicon nor a fallback could read carry no
+    phonemes; they are left out, as Kokoro's own English pipeline does."""
+    if not tokens:
+        return phonemes
+    return "".join(token.phonemes + (" " if token.whitespace else "") for token in tokens if token.phonemes).strip()
 
 
 ENGINES = {"qwen": Qwen, "kokoro": Kokoro}
@@ -116,15 +142,17 @@ def run_worker(port):
                     model = MODELS[runtime["model_id"]]
                     missing = [path for path in runtime["paths"].values() if not Path(path).exists()]
                     if missing:
-                        raise RunnerError("模型文件缺失：" + "、".join(missing), "runtime_unavailable", 503)
+                        raise RunnerError(Text("error.modelFilesMissing", paths=Joined(missing)),
+                                          "runtime_unavailable", 503)
                     try:
                         engine = ENGINES[model.engine](model, runtime["paths"], runtime["device"])
                     except (ModuleNotFoundError, OSError) as exc:
-                        raise RunnerError(f"运行环境缺失或无法加载。{exc}", "runtime_unavailable", 503) from exc
+                        raise RunnerError(Text("error.runtimeLoad", detail=describe(exc)),
+                                          "runtime_unavailable", 503) from exc
                     ipc.send(channel, {"ready": True})
                     continue
                 if message["op"] != "speech" or engine is None:
-                    raise ValueError("推理进程尚未加载模型。")
+                    raise RunnerError(Text("error.workerNotLoaded"), "runtime_unavailable", 503)
                 import numpy as np
                 from .audio import RATE, resample
                 request = message["request"]
@@ -134,17 +162,18 @@ def run_worker(port):
                                                 (request["seed"] + index) % (2**31 - 1))
                     chunk = resample(audio, rate)
                     if not chunk.size or not np.isfinite(chunk).all():
-                        raise ValueError("模型没有返回可用音频。")
+                        raise RunnerError(Text("error.noAudio"), "generation_failed", 502)
                     if parts:
                         parts.append(np.zeros(RATE // 10, dtype=np.float32))
                     parts.append(chunk)
                 ipc.send(channel, {"sample_rate": RATE}, np.concatenate(parts).astype("<f4").tobytes())
             except RunnerError as exc:
                 traceback.print_exc()
-                ipc.send(channel, {"error": str(exc), "code": exc.code, "status": exc.status})
+                ipc.send(channel, {"error": dump(exc.message), "code": exc.code, "status": exc.status})
             except Exception:
                 traceback.print_exc()
-                ipc.send(channel, {"error": "推理失败。请查看工作进程日志。", "code": "generation_failed", "status": 502})
+                ipc.send(channel, {"error": dump(Text("error.inferenceFailed")), "code": "generation_failed",
+                                   "status": 502})
 
 
 if __name__ == "__main__":

@@ -1,10 +1,13 @@
 from ipaddress import IPv4Address
 import os
+import secrets
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from platformdirs import user_data_path
+
+from .messages import Text
 
 
 @dataclass(frozen=True)
@@ -29,13 +32,13 @@ class Settings:
         settings = cls(root=root, models_dir=models.resolve(), runtime_python=raw.get("runtime_python", {}), **server)
         for port in (settings.port, settings.lan_port):
             if type(port) is not int or not 1 <= port <= 65535:
-                raise ValueError("端口必须为 1 至 65535 之间的整数。")
+                raise ValueError(Text("config.port"))
         if settings.lan_host:
             address = IPv4Address(settings.lan_host)
             if address.is_unspecified or address.is_loopback or address.is_multicast:
-                raise ValueError("请使用这台电脑在局域网中的 IPv4 地址。")
+                raise ValueError(Text("config.lanHost"))
         if settings.lan_host and settings.port == settings.lan_port:
-            raise ValueError("管理端口和局域网 API 端口需要使用不同的值。")
+            raise ValueError(Text("config.samePorts"))
         return settings
 
     @property
@@ -49,3 +52,13 @@ class Settings:
     def prepare(self):
         for path in (self.root, self.models_dir, self.samples_dir, self.generations_dir):
             path.mkdir(parents=True, exist_ok=True)
+
+    def admin_token(self):
+        """The secret that opens the admin page. It is kept in the data directory, so a bookmarked page keeps
+        working after a restart; deleting the file issues a new one on the next start."""
+        path = self.root / "admin-token"
+        token = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+        if not token:
+            token = secrets.token_urlsafe(24)
+            path.write_text(token, encoding="utf-8")
+        return token

@@ -7,17 +7,14 @@ import struct
 import threading
 
 from .catalog import KOKORO_VOICE_LANGUAGE
+from .messages import Text
 
 GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 GGUF_STRING, GGUF_ARRAY = 8, 9
 # general.file_type is either a llama.cpp file type number or its name.
 GGUF_FILE_TYPES = {0: "F32", 1: "F16", 7: "Q8_0", 15: "Q4_K_M", 32: "BF16"}
-FACT_LABELS = {
-    "general.architecture": "架构", "general.name": "名称", "general.file_type": "量化",
-    "qwen3-tts.model_size": "尺寸", "qwen3-tts.model_type": "类型", "qwen3-tts.tokenizer_type": "tokenizer",
-}
-ROLE_LABELS = {"talker": "模型权重", "codec": "12Hz tokenizer", "weights": "模型权重",
-               "config": "config.json", "voices": "voices 音色目录"}
+# Metadata strings longer than this are not names or labels; the file is damaged.
+MAX_STRING = 1 << 20
 _cache = {}
 _cache_lock = threading.Lock()
 
@@ -38,15 +35,17 @@ def _read(stream, fmt):
     size = struct.calcsize(fmt)
     data = stream.read(size)
     if len(data) != size:
-        raise ValueError("GGUF 文件不完整。")
+        raise ValueError("GGUF file is truncated")
     return struct.unpack(fmt, data)[0]
 
 
 def _string(stream):
     length = _read(stream, "<Q")
+    if length > MAX_STRING:
+        raise ValueError("GGUF string is too long")
     data = stream.read(length)
     if len(data) != length:
-        raise ValueError("GGUF 文件不完整。")
+        raise ValueError("GGUF file is truncated")
     return data.decode("utf-8", "replace")
 
 
@@ -63,15 +62,15 @@ def _value(stream, kind):
             for _ in range(count):
                 stream.seek(_read(stream, "<Q"), 1)
         else:
-            raise ValueError("GGUF 元数据格式无法识别。")
+            raise ValueError("unknown GGUF array type")
         return None
-    raise ValueError("GGUF 元数据格式无法识别。")
+    raise ValueError("unknown GGUF value type")
 
 
 def _gguf(path):
     with path.open("rb") as stream:
         if stream.read(4) != b"GGUF" or _read(stream, "<I") < 2:
-            raise ValueError("不是可读取的 GGUF 文件。")
+            raise ValueError("not a GGUF file")
         _read(stream, "<Q")
         metadata = {}
         for _ in range(_read(stream, "<Q")):
@@ -98,40 +97,49 @@ def _norm(value):
     return re.sub(r"[\s_\-]", "", str(value)).lower()
 
 
+def _mismatch(path, key, actual, expected):
+    return Text("verify.factMismatch", name=path.name, fact=Text("fact." + key),
+                actual=actual if actual is not None else Text("verify.unknown"), expected=expected)
+
+
 def check(spec, path):
-    """Return None when the file fits the spec, or a short reason when it does not."""
+    """Return None when the file fits the spec, or a short reason (a Text) when it does not."""
     path = Path(path)
     if spec.role == "voices":
         if not path.is_dir():
-            return "缺少 voices 目录"
+            return Text("verify.noVoicesFolder")
         if not any(item.stem[:2] in KOKORO_VOICE_LANGUAGE for item in path.glob("*.pt")):
-            return "voices 目录中没有可用的音色文件"
+            return Text("verify.noVoiceFiles")
         return None
     if not path.is_file() or not path.stat().st_size:
-        return f"缺少 {spec.path}"
+        return Text("verify.missingFile", path=spec.path)
     if spec.role == "config":
         try:
             json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return f"{path.name} 无法读取"
+            return Text("verify.unreadable", name=path.name)
         return None
     if path.suffix.lower() == ".gguf":
         try:
             metadata = gguf_metadata(path)
-        except (OSError, ValueError):
-            return f"{path.name} 不是可读取的 GGUF 文件"
+        except (OSError, ValueError, OverflowError):
+            return Text("verify.notGguf", name=path.name)
         for key, expected in spec.expect:
             actual = metadata.get(key)
             if key == "general.file_type" and isinstance(actual, int):
                 actual = GGUF_FILE_TYPES.get(actual, actual)
             if _norm(actual) != _norm(expected):
-                return f"{path.name} 的{FACT_LABELS.get(key, key)}是 {actual if actual is not None else '未知'}，需要 {expected}"
+                return _mismatch(path, key, actual, expected)
         return None
     for key, expected in spec.expect:
         if key == "sha256":
             if path.stat().st_size != spec.size or sha256(path) != expected:
-                return f"{path.name} 与官方权重不一致"
+                return Text("verify.notOfficial", name=path.name)
     return None
+
+
+def _other_architecture(reason):
+    return reason.key == "verify.factMismatch" and reason.params["fact"] == Text("fact.general.architecture")
 
 
 def _candidates(spec, directory, preferred):
@@ -148,7 +156,7 @@ def _candidates(spec, directory, preferred):
 
 
 def locate(model, directory, preferred=None):
-    """Find each of the model's files in one directory. Returns (paths, problems)."""
+    """Find each of the model's files in one directory. Returns (paths, problems), the problems as Text."""
     directory = Path(directory)
     paths, problems = {}, []
     for spec in model.files:
@@ -161,9 +169,9 @@ def locate(model, directory, preferred=None):
             reasons.append(reason)
         else:
             # A file of another kind (wrong architecture) says nothing useful about what is missing.
-            related = [reason for reason in reasons if f"的{FACT_LABELS['general.architecture']}是" not in reason]
-            label = ROLE_LABELS.get(spec.role, spec.role)
-            problems.append(f"{label}：{related[0] if related else '目录中没有找到 ' + spec.path}")
+            related = [reason for reason in reasons if not _other_architecture(reason)]
+            problems.append(Text("verify.problem", role=Text("fileRole." + spec.role),
+                                 reason=related[0] if related else Text("verify.notInFolder", path=spec.path)))
     return (paths if not problems else None), problems
 
 

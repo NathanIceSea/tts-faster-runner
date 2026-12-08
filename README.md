@@ -16,9 +16,11 @@ python -m spacy download en_core_web_sm
 tts-faster-runner serve --open
 ```
 
-只使用 Qwen3-TTS 时，安装 `".[qwen-cuda]"`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。将已构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.0-py3-none-any.whl[qwen-cuda,kokoro]"`。也可以通过 `python -m tts_faster_runner serve` 启动。
+只使用 Qwen3-TTS 时，安装 `".[qwen-cuda]"`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。Kokoro v1.1-zh 的普通话里夹带英文时，装有 `en_core_web_sm` 读得最准，没有时改用 espeak 读出英文。将已构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.0-py3-none-any.whl[qwen-cuda,kokoro]"`。也可以通过 `python -m tts_faster_runner serve` 启动。
 
-程序只检测运行环境，不负责安装。「运行环境」页分推理后端、运行框架、依赖库和设备显示检测结果，缺少的组件旁给出可以复制的 PowerShell 命令。Qwen3-TTS 需要支持 CUDA 12 的 NVIDIA 驱动。Kokoro 默认在 CPU 运行，要在显卡上运行，先按 PyTorch 的安装说明为对应的 Python 安装 CUDA 版 PyTorch。缺少某个语言需要的依赖库时，只有这个语言不可选，例如没有 spaCy 英语模型时，Kokoro 的美式英语和英式英语不可选。服务启动时会打印管理地址，默认是 `http://127.0.0.1:17800`。[`realtimetts-qwen-native`](https://pypi.org/project/realtimetts-qwen-native/) · [PyTorch 安装说明](https://pytorch.org/get-started/locally/)
+程序只检测运行环境，不负责安装。「运行环境」页分推理后端、运行框架、依赖库和设备显示检测结果，缺少的组件旁给出可以复制的 PowerShell 命令。Qwen3-TTS 需要支持 CUDA 12 的 NVIDIA 驱动。Kokoro 默认在 CPU 运行，要在显卡上运行，先按 PyTorch 的安装说明为对应的 Python 安装 CUDA 版 PyTorch。缺少某个语言需要的依赖库时，只有这个语言不可选，例如没有 spaCy 英语模型时，Kokoro 的美式英语和英式英语不可选。qwentts.cpp 只能使用 CUDA 显卡，安装的不是 CUDA 版时，它不提供任何设备。
+
+服务启动时会打印管理地址，形如 `http://127.0.0.1:17800/?token=…`。管理界面需要这个令牌，用打印的地址或 `--open` 打开一次，浏览器就会记住，之后直接打开 `http://127.0.0.1:17800` 即可。令牌保存在数据目录的 `admin-token` 文件里，重启后不变；删除这个文件，下次启动时会换成新的令牌，之前的浏览器需要重新用打印的地址打开。侧栏底部可以切换主题（跟随系统、浅色、深色）和界面语言（中文、英文）。[`realtimetts-qwen-native`](https://pypi.org/project/realtimetts-qwen-native/) · [PyTorch 安装说明](https://pytorch.org/get-started/locally/)
 
 ## 制作语音
 
@@ -27,13 +29,14 @@ tts-faster-runner serve --open
 - 在「模型」准备模型。可以直接下载，也可以在模型条目上指定已有的文件。已有的本地权重较多时，用「批量识别本地目录」一次认出并使用它们。
 - 在「语音」新建语音。选模型后，表单只显示这个模型接受的参数。内置音色和声音描述不需要样本，可以直接保存。
 - 在「试听与生成」调声音。左边是语音表单里的模型、运行环境和声音参数，在顶部选一条语音或「自定义」，点「导入」后开始调，改完直接生成，不影响已保存的语音；右边列出每次的结果和当时用的参数，适合反复调 VoiceDesign 的声音描述再对比。调满意了点「另存为新语音」，这时再起名字。已有语音要改，到「语音」里编辑。
-- 结果先临时保留，满意的点「保存为样本」，未保存的结果在服务重启后清除。点「载入配置」可以回到某次结果用的参数。
+- 生成前可以填写种子，留空则每次随机。点「载入配置」回到某次结果用的参数和种子，用同一配置和种子再生成会得到相同的音频；固定种子后只改声音描述，对比出的就只是描述的差别。
+- 结果先临时保留，满意的点「保存为样本」，未保存的结果在服务重启后清除。超过 120 秒的结果可以试听，但不能保存为样本。
 - 在「样本库」挑一份样本，选「用于克隆」，程序会在「试听与生成」里用支持克隆的模型填好参考音，试听满意后另存为语音。样本也可以录制或上传。
 - 语音保存后即可复制 ID，交给插件调用。
 
 声音描述适合“先设计、再克隆”。同一段描述每次生成的音色都有差异，用 VoiceDesign 多生成几次，挑一条存为样本，再用 Base 克隆，就得到音色固定的语音。克隆时默认结合逐字稿模仿发音和节奏，只想提取音色时选「仅使用音色」。
 
-样本库接受 8 至 96 kHz、16 位 PCM WAV，单声道和双声道均可。单份样本应为 0.25 至 120 秒，大小上限 12 MiB。样本可以写备注，记下语言、录制条件或用途。生成的样本会记下生成时的模型、运行环境、声音参数和种子，不记录来自哪条语音；凭这份配置，可以在「样本库」把它另存为新语音。
+样本库接受 8 至 96 kHz、16 位 PCM WAV，单声道和双声道均可。单份样本应为 0.25 至 120 秒，大小上限 12 MiB。样本可以写备注，记下语言、录制条件或用途。生成的样本会记下生成时的模型、运行环境、声音参数、参考音当时的名称和种子，不记录来自哪条语音；凭这份配置，可以在「样本库」把它另存为新语音。
 
 ## 模型
 
@@ -58,7 +61,7 @@ Qwen3-TTS 的语言是汉语、英语、日语、韩语、德语、法语、俄�
 tts-faster-runner serve --lan-host 192.168.1.25 --lan-port 17801
 ```
 
-公开接口支持 `GET /v1/models` 和 `POST /v1/audio/speech`。插件可以通过扩展接口 `GET /v1/audio/voices` 读取可用的语音，每项包含 `id`、`name`、`model`、`language` 和中文语言名 `language_name`。对于只允许填写通用模型名的客户端，填写 `tts-1`，服务按语音 ID 选择模型。下例可在 PowerShell 中运行。
+公开接口支持 `GET /v1/models` 和 `POST /v1/audio/speech`。插件可以通过扩展接口 `GET /v1/audio/voices` 读取可用的语音，每项包含 `id`、`name`、`model`、`language` 和语言名 `language_name`。语言名和错误信息按请求的 `Accept-Language` 用中文或英文返回，未指定时使用电脑的系统语言。列表中的语音都可以调用；语音暂时不可用时，调用返回 409 和原因。对于只允许填写通用模型名的客户端，填写 `tts-1`，服务按语音 ID 选择模型。下例可在 PowerShell 中运行。
 
 ```powershell
 $request = @{
@@ -72,7 +75,7 @@ Invoke-WebRequest -Method Post -Uri http://127.0.0.1:17800/v1/audio/speech `
     -OutFile speech.wav
 ```
 
-标准接口的兼容范围包括 `model`、`input`、`voice`、`speed`、`response_format` 和 `instructions`。默认 MP3，也支持 WAV 和 PCM。WAV 和 PCM 输出均为单声道、24 kHz、16 位，裸 PCM 使用小端序。请求返回完整音频。`instructions` 只在请求写明模型 ID、且这个模型接受声音描述时生效。OpenAI 客户端需要在构造函数中填 API Key 时可填写任意占位值。局域网端口只提供插件 API 和健康检查，管理界面留在本机。[`Create speech` 接口](https://platform.openai.com/docs/api-reference/audio/createSpeech)
+标准接口的兼容范围包括 `model`、`input`、`voice`、`speed`、`response_format` 和 `instructions`。默认 MP3，也支持 WAV 和 PCM。WAV 和 PCM 输出均为单声道、24 kHz、16 位，裸 PCM 使用小端序。请求返回完整音频。`instructions` 只在请求写明模型 ID、且这个模型接受声音描述时生效。OpenAI 客户端需要在构造函数中填 API Key 时可填写任意占位值。客户端 API 不需要鉴权，局域网中能访问这个端口的设备都可以调用，只在可信的网络里开启。局域网端口只提供插件 API 和健康检查，管理界面留在本机。[`Create speech` 接口](https://platform.openai.com/docs/api-reference/audio/createSpeech)
 
 ## 数据位置
 
@@ -82,7 +85,7 @@ Invoke-WebRequest -Method Post -Uri http://127.0.0.1:17800/v1/audio/speech `
 tts-faster-runner serve --data-dir "D:\TTS\Runner" --open
 ```
 
-数据库、样本、临时生成结果和日志放在数据目录中。推理进程的日志按设备记录，超过 1 MiB 时转存为同名的 `.1` 文件，只保留最近一份旧日志。下载成功后不留日志，失败的下载日志可以在「状态」页查看和删除。权重默认下载到 `models/`，也可以在数据目录创建 `server.toml` 单独设置。指定已有文件时，服务只记录位置，文件仍由你管理。迁移前停服务，再复制整个数据目录；指定文件的模型在新位置要重新指定路径。
+数据库、样本、临时生成结果、日志和管理令牌 `admin-token` 放在数据目录中。推理进程的日志按设备记录，超过 1 MiB 时转存为同名的 `.1` 文件，只保留最近一份旧日志。下载成功后不留日志，失败的下载日志可以在「状态」页查看和删除。权重默认下载到 `models/`，也可以在数据目录创建 `server.toml` 单独设置。指定已有文件时，服务只记录位置，文件仍由你管理。迁移前停服务，再复制整个数据目录；指定文件的模型在新位置要重新指定路径。
 
 ```toml
 models_dir = 'D:\TTS\Models'
@@ -95,7 +98,7 @@ qwentts = 'D:\TTS\QwenRuntime\Scripts\python.exe'
 kokoro = 'D:\TTS\KokoroRuntime\Scripts\python.exe'
 ```
 
-`runtime_python` 可省略，按推理后端指定独立的 Python 环境，键名是 `qwentts` 和 `kokoro`。指定后，推理后端的运行框架和依赖库都在那个环境中检测，推理也在那里进行，需要在其中安装推理后端及其依赖库。同一设备一次保留一个已加载的模型，换模型时重新加载，所以常用的两条语音最好分在不同设备上，例如 Kokoro 用 CPU、Qwen3-TTS 用显卡。RTF 是本次服务端耗时除以音频时长，低于 1 代表生成比播放快。首次使用一条语音时，耗时包含模型加载。
+`runtime_python` 可省略，按推理后端指定独立的 Python 环境，键名是 `qwentts` 和 `kokoro`。指定后，推理后端的运行框架和依赖库都在那个环境中检测，推理也在那里进行，需要在其中安装推理后端及其依赖库。同一设备一次保留一个已加载的模型，换模型时重新加载，所以常用的两条语音最好分在不同设备上，例如 Kokoro 用 CPU、Qwen3-TTS 用显卡。RTF 是本次服务端耗时（含排队、合成和编码）除以音频时长，低于 1 代表生成比播放快。首次使用一条语音时，耗时包含模型加载。
 
 ## 开发
 

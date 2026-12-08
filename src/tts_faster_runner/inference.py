@@ -12,6 +12,7 @@ import numpy as np
 
 from . import ipc
 from .database import RunnerError
+from .messages import Text, describe, load
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -65,9 +66,14 @@ class RollingLog:
 
 
 def _pump(stream, log):
+    """Copy the worker's output into its log. The output is read to the end even when the log cannot be written,
+    so a full pipe never stalls the worker."""
     try:
         for line in iter(stream.readline, b""):
-            log.write(line.decode("utf-8", "replace"))
+            try:
+                log.write(line.decode("utf-8", "replace"))
+            except OSError:
+                pass
     finally:
         stream.close()
         log.close()
@@ -104,11 +110,11 @@ class Worker:
                     except TimeoutError:
                         continue
                 if self.socket is None:
-                    raise RunnerError(f"无法启动推理进程。请查看 {log_path.name}。", "runtime_unavailable", 503)
+                    raise RunnerError(Text("error.workerStart", log=log_path.name), "runtime_unavailable", 503)
                 self.socket.settimeout(15)
                 hello, _ = ipc.receive(self.socket)
                 if not secrets.compare_digest(str(hello.get("token", "")), token):
-                    raise ValueError("推理进程握手失败。")
+                    raise ValueError(Text("error.workerHandshake"))
                 self.socket.settimeout(180)
                 self.call("load", runtime=runtime)
             except Exception:
@@ -119,28 +125,35 @@ class Worker:
         ipc.send(self.socket, {"op": op, **payload})
         reply, audio = ipc.receive(self.socket)
         if "error" in reply:
-            raise RunnerError(reply["error"], reply.get("code", "generation_failed"), reply.get("status", 502))
+            raise RunnerError(load(reply["error"]), reply.get("code", "generation_failed"), reply.get("status", 502))
         return audio
 
     def close(self):
-        if self.socket:
-            self.socket.close()
-            self.socket = None
-        if self.process:
-            if self.process.poll() is None:
-                try:
-                    self.process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    self.process.terminate()
-                    self.process.wait(timeout=5)
-            self.process = None
-        if self.pump:
-            # Let the last lines reach the log before another worker appends to it.
-            self.pump.join(timeout=2)
-            self.pump = None
-        if self.log:
-            self.log.close()
-            self.log = None
+        """Stop the worker: it exits once its socket closes; one that does not is terminated, then killed.
+        The log is closed whatever happens to the process."""
+        try:
+            if self.socket:
+                self.socket.close()
+                self.socket = None
+            if self.process:
+                for stop, wait in ((None, 2), (self.process.terminate, 5), (self.process.kill, 5)):
+                    if self.process.poll() is not None:
+                        break
+                    if stop:
+                        stop()
+                    try:
+                        self.process.wait(timeout=wait)
+                    except subprocess.TimeoutExpired:
+                        continue
+                self.process = None
+        finally:
+            if self.pump:
+                # Let the last lines reach the log before another worker appends to it.
+                self.pump.join(timeout=2)
+                self.pump = None
+            if self.log:
+                self.log.close()
+                self.log = None
 
 
 @dataclass
@@ -158,19 +171,31 @@ class Inference:
         self.slots_lock = threading.Lock()
 
     def loaded(self):
+        """The model each device holds. A worker is replaced under its slot's lock, so read each one once."""
         with self.slots_lock:
-            return {device: {"model_id": slot.worker.model_id, "backend": slot.worker.backend}
-                    for device, slot in self.slots.items() if slot.worker}
+            workers = {device: slot.worker for device, slot in self.slots.items()}
+        return {device: {"model_id": worker.model_id, "backend": worker.backend}
+                for device, worker in workers.items() if worker is not None}
+
+    def release(self, model_id):
+        """Close the workers holding a model whose files are about to change or go, waiting for requests in progress."""
+        with self.slots_lock:
+            slots = list(self.slots.values())
+        for slot in slots:
+            with slot.lock:
+                if slot.worker is not None and slot.worker.model_id == model_id:
+                    slot.worker.close()
+                    slot.worker = None
 
     def synthesize(self, runtime, request):
         device = runtime["device"]
         with self.slots_lock:
             slot = self.slots.setdefault(device, Slot())
         with slot.lock:
-            if slot.worker is not None and slot.worker.key != runtime_key(runtime):
-                slot.worker.close()
-                slot.worker = None
             try:
+                if slot.worker is not None and slot.worker.key != runtime_key(runtime):
+                    worker, slot.worker = slot.worker, None
+                    worker.close()
                 if slot.worker is None:
                     python = self.settings.runtime_python.get(runtime["backend"], sys.executable)
                     log = self.settings.root / f"worker-{device.replace(':', '-')}.log"
@@ -179,15 +204,19 @@ class Inference:
                 return np.frombuffer(result, dtype="<f4")
             except (OSError, EOFError, ValueError) as exc:
                 if slot.worker is not None:
-                    slot.worker.close()
-                    slot.worker = None
-                raise RunnerError(
-                    f"推理进程中断。请检查设备、运行环境和工作进程日志。{exc}", "runtime_unavailable", 503,
-                ) from exc
+                    worker, slot.worker = slot.worker, None
+                    worker.close()
+                raise RunnerError(Text("error.workerInterrupted", detail=describe(exc)), "runtime_unavailable", 503) from exc
 
     def close(self):
-        for slot in self.slots.values():
+        """Stop every worker; one that fails to stop does not keep the others running."""
+        with self.slots_lock:
+            slots = list(self.slots.values())
+        for slot in slots:
             with slot.lock:
-                if slot.worker is not None:
-                    slot.worker.close()
-                    slot.worker = None
+                worker, slot.worker = slot.worker, None
+                if worker is not None:
+                    try:
+                        worker.close()
+                    except Exception:
+                        pass

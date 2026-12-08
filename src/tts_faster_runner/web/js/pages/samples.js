@@ -1,17 +1,18 @@
 // 样本库: recorded, uploaded and generated audio, used as reference audio for cloning.
 
-import {SOURCES, api, go, html, isReady, runtimeLabel, sampleOf, sampleURL, seconds, state, time} from '../lib.js';
+import {t} from '../i18n.js';
+import {SOURCE_KEYS, api, go, html, isReady, runtimeLabel, sampleOf, sampleURL, seconds, sourceLabel, state, time} from '../lib.js';
 import {badge, button, confirmDelete, emptyCard, facts, input, item, list, notice, openDialog, pageHead, pairs,
   select, textarea} from '../ui.js';
-import {saveAsVoice} from '../voice.js';
+import {configPairs, saveAsVoice} from '../voice.js';
 import {useConfig} from './studio.js';
 
 const filter = {source: '', model: ''};
 
 export const sampleFields = (sample = {}) => html`
-  ${input('name', '样本名称', sample.name ?? '', {required: true, maxlength: 100})}
-  ${textarea('transcript', '逐字稿', sample.transcript ?? '', {maxlength: 4096})}
-  ${textarea('note', '备注（可选）', sample.note ?? '', {maxlength: 4096, rows: 2, placeholder: '例如语言、录制条件或用途'})}`;
+  ${input('name', t('samples.name'), sample.name ?? '', {required: true, maxlength: 100})}
+  ${textarea('transcript', t('samples.transcript'), sample.transcript ?? '', {maxlength: 4096})}
+  ${textarea('note', t('samples.note'), sample.note ?? '', {maxlength: 4096, rows: 2, placeholder: t('samples.notePlaceholder')})}`;
 
 export const sampleMetadata = data => ({name: data.get('name'), transcript: data.get('transcript'), note: data.get('note')});
 
@@ -24,41 +25,43 @@ function sampleItem(sample, clone) {
   return item({
     key: id,
     title: sample.name,
-    badges: badge(SOURCES[sample.source]),
+    badges: badge(sourceLabel(sample.source)),
     meta: [facts([seconds(sample.duration), sample.sample_rate / 1000 + ' kHz', time(sample.created_at)]),
       origin && facts([origin.model_name, origin.runtime && runtimeLabel(origin.runtime),
-        origin.seed !== undefined && origin.seed !== null && '种子 ' + origin.seed]),
+        origin.seed !== undefined && origin.seed !== null && t('studio.seed', {seed: origin.seed})]),
       sample.note && html`<span class="note">${sample.note}</span>`],
-    body: html`${pairs(sample.origin?.summary ?? [])}
+    body: html`${pairs(configPairs(origin))}
       <audio controls preload="none" src="${sampleURL(id)}"></audio>
-      ${sample.transcript ? html`<details><summary>逐字稿</summary><p>${sample.transcript}</p></details>` :
-        html`<p class="hint">还没有逐字稿</p>`}`,
-    actions: [clone && button('用于克隆', 'sample-clone', {id}),
-      complete(origin) && button('另存为新语音', 'sample-voice', {id}), button('编辑', 'sample-edit', {id}),
-      button('删除', 'sample-delete', {id, kind: 'danger'})],
+      ${sample.transcript ? html`<details><summary>${t('samples.transcript')}</summary><p>${sample.transcript}</p></details>` :
+        html`<p class="hint">${t('samples.noTranscript')}</p>`}`,
+    actions: [clone && button(t('samples.clone'), 'sample-clone', {id}),
+      complete(origin) && button(t('voice.saveAsTitle'), 'sample-voice', {id}), button(t('common.edit'), 'sample-edit', {id}),
+      button(t('common.delete'), 'sample-delete', {id, kind: 'danger'})],
   });
 }
 
-function filters() {
-  const models = new Map();
-  for (const sample of state.samples) {
-    if (sample.origin?.model_id) models.set(sample.origin.model_id, sample.origin.model_name);
-  }
-  const all = [{value: '', label: '全部'}];
+function filters(models) {
+  const all = [{value: '', label: t('common.all')}];
   return html`<div class="filters">
-    ${select('source', '来源', all.concat(Object.entries(SOURCES).map(([value, label]) => ({value, label}))), filter.source)}
-    ${models.size > 0 && select('model', '生成模型', all.concat([...models].map(([value, label]) => ({value, label}))),
+    ${select('source', t('samples.source'), all.concat(SOURCE_KEYS.map(value => ({value, label: sourceLabel(value)}))), filter.source)}
+    ${models.size > 0 && select('model', t('samples.model'), all.concat([...models].map(([value, label]) => ({value, label}))),
       filter.model)}
   </div>`;
 }
 
 function render(root) {
+  const models = new Map();
+  for (const sample of state.samples) {
+    if (sample.origin?.model_id) models.set(sample.origin.model_id, sample.origin.model_name);
+  }
+  // A model filter whose last sample is gone has no option left to show it by; fall back to all models.
+  if (!models.has(filter.model)) filter.model = '';
   const shown = state.samples.filter(sample => (!filter.source || sample.source === filter.source) &&
     (!filter.model || sample.origin?.model_id === filter.model));
   const clone = state.models.some(model => model.params.some(param => param.kind === 'sample'));
-  const actions = html`${button('录制样本', 'sample-record')}${button('上传样本', 'sample-upload', {kind: 'primary'})}`;
-  root.innerHTML = String(html`${pageHead('样本库', actions)}${state.samples.length ? html`${filters()}${shown.length ?
-    list(shown.map(sample => sampleItem(sample, clone))) : emptyCard('没有符合条件的样本')}` : emptyCard('还没有样本')}`);
+  const actions = html`${button(t('samples.record'), 'sample-record')}${button(t('samples.upload'), 'sample-upload', {kind: 'primary'})}`;
+  root.innerHTML = String(html`${pageHead(t('page.samples'), actions)}${state.samples.length ? html`${filters(models)}${shown.length ?
+    list(shown.map(sample => sampleItem(sample, clone))) : emptyCard(t('samples.emptyFiltered'))}` : emptyCard(t('samples.empty'))}`);
   root.querySelectorAll('.filters select').forEach(element => element.addEventListener('change', () => {
     filter[element.name] = element.value;
     render(root);
@@ -69,7 +72,7 @@ function render(root) {
 function cloneSample(sample) {
   const model = state.models.find(entry => isReady(entry) && entry.params.some(param => param.kind === 'sample'));
   if (!model) {
-    notice('先在「模型」准备一个支持参考音克隆的模型，例如 Qwen3-TTS Base。', true);
+    notice(t('samples.needCloneModel'), true);
     return;
   }
   const params = {sample_id: sample.id};
@@ -105,15 +108,15 @@ function recordSample() {
   let active = true;
   const stopTracks = () => stream?.getTracks().forEach(track => track.stop());
   const {body, submitButton} = openDialog({
-    title: '录制样本',
-    content: html`${sampleFields()}<div class="recorder"><button type="button" class="button" data-part="toggle">开始录制</button>
+    title: t('samples.record'),
+    content: html`${sampleFields()}<div class="recorder"><button type="button" class="button" data-part="toggle">${t('samples.startRecording')}</button>
       <p class="hint" data-part="status" aria-live="polite"></p><audio controls hidden></audio></div>`,
-    label: '保存',
+    label: t('common.save'),
     submit: data => {
-      if (!recording) throw new Error('请先录制一段音频。');
+      if (!recording) throw new Error(t('samples.recordRequired'));
       data.set('file', recording, 'recording.wav');
       data.set('source', 'recorded');
-      return api('samples', 'POST', data).then(() => '已保存到样本库');
+      return api('samples', 'POST', data).then(() => t('studio.savedSample'));
     },
     onClose: () => {
       active = false;
@@ -136,7 +139,7 @@ function recordSample() {
     trigger.disabled = true;
     submitButton.disabled = true;
     try {
-      if (!navigator.mediaDevices || !window.MediaRecorder) throw new Error('请用本机管理地址打开页面，并允许麦克风访问。');
+      if (!navigator.mediaDevices || !window.MediaRecorder) throw new Error(t('samples.micUnavailable'));
       stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1}});
       if (!active) {
         stopTracks();
@@ -154,20 +157,20 @@ function recordSample() {
           context = new AudioContext({sampleRate: 24000});
           const buffer = await context.decodeAudioData(await new Blob(chunks, {type: recorder.mimeType}).arrayBuffer());
           if (!active) return;
-          if (buffer.duration < 0.25) throw new Error('请录制至少 0.25 秒。');
+          if (buffer.duration < 0.25) throw new Error(t('samples.recordTooShort'));
           recording = wav(buffer);
           if (url) URL.revokeObjectURL(url);
           url = URL.createObjectURL(recording);
           player.src = url;
           player.hidden = false;
-          status.textContent = '录制完成';
+          status.textContent = t('samples.recorded');
         } catch (error) {
           status.textContent = error.message;
         } finally {
           if (context) await context.close().catch(() => {});
           if (active) {
             trigger.disabled = false;
-            trigger.textContent = '重新录制';
+            trigger.textContent = t('samples.recordAgain');
             submitButton.disabled = !recording;
           }
         }
@@ -175,8 +178,8 @@ function recordSample() {
       recorder.start();
       limit = setTimeout(() => { if (recorder.state === 'recording') recorder.stop(); }, 119000);
       trigger.disabled = false;
-      trigger.textContent = '结束录制';
-      status.textContent = '正在录制…';
+      trigger.textContent = t('samples.stopRecording');
+      status.textContent = t('samples.recording');
     } catch (error) {
       stopTracks();
       status.textContent = error.message;
@@ -187,26 +190,26 @@ function recordSample() {
 }
 
 export default {
-  title: '样本库',
+  title: () => t('page.samples'),
   icon: 'samples',
   render,
   actions: {
     'sample-record': recordSample,
     'sample-upload': () => openDialog({
-      title: '上传样本',
+      title: t('samples.upload'),
       content: html`${sampleFields()}
-        <label class="field"><span class="label">WAV 文件</span><input name="file" type="file" accept=".wav,audio/wav" required>
-        <span class="hint">16 位 PCM WAV，8 至 96 kHz，0.25 至 120 秒</span></label>`,
-      label: '上传',
-      submit: data => api('samples', 'POST', data).then(() => '已保存到样本库'),
+        <label class="field"><span class="label">${t('samples.wavFile')}</span><input name="file" type="file" accept=".wav,audio/wav" required>
+        <span class="hint">${t('samples.wavHint')}</span></label>`,
+      label: t('samples.uploadAction'),
+      submit: data => api('samples', 'POST', data).then(() => t('studio.savedSample')),
     }),
     'sample-edit': id => openDialog({
-      title: '编辑样本',
+      title: t('samples.editTitle'),
       content: sampleFields(sampleOf(id)),
-      submit: data => api('samples/' + id, 'PUT', sampleMetadata(data)).then(() => '已保存'),
+      submit: data => api('samples/' + id, 'PUT', sampleMetadata(data)).then(() => t('common.saved')),
     }),
-    'sample-delete': id => confirmDelete({title: '删除样本', path: 'samples/' + id, done: '已删除样本',
-      question: '删除样本「' + sampleOf(id).name + '」？'}),
+    'sample-delete': id => confirmDelete({title: t('samples.deleteTitle'), path: 'samples/' + id, done: t('samples.deleted'),
+      question: t('samples.deleteQuestion', {name: sampleOf(id).name})}),
     'sample-clone': id => cloneSample(sampleOf(id)),
     'sample-voice': id => saveAsVoice(sampleOf(id).origin, {name: sampleOf(id).name}),
   },

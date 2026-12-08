@@ -4,8 +4,16 @@ import wave
 
 import numpy as np
 
+from .messages import Text
+
 RATE = 24000
 MAX_SAMPLE_BYTES = 12 * 1024 * 1024
+# Samples serve as reference audio, so their length is bounded; generations longer than this cannot be kept as samples.
+SAMPLE_SECONDS = (0.25, 120)
+
+
+def sample_length_ok(seconds):
+    return SAMPLE_SECONDS[0] <= seconds <= SAMPLE_SECONDS[1]
 
 
 def read_wav(data):
@@ -15,14 +23,14 @@ def read_wav(data):
                 source.getnchannels(), source.getsampwidth(), source.getframerate(), source.getnframes()
             )
             if channels not in (1, 2) or width != 2 or not 8000 <= rate <= 96000:
-                raise ValueError("请选择 8 至 96 kHz、16 位 PCM 的单声道或双声道 WAV。")
-            if count < rate // 4 or count > rate * 120:
-                raise ValueError("样本时长应为 0.25 至 120 秒。")
+                raise ValueError(Text("error.wavFormat"))
+            if not sample_length_ok(count / rate):
+                raise ValueError(Text("error.wavDuration"))
             frames = source.readframes(count)
             if len(frames) != count * channels * width:
-                raise ValueError("WAV 文件不完整。")
+                raise ValueError(Text("error.wavIncomplete"))
     except (wave.Error, EOFError) as exc:
-        raise ValueError("请选择有效的 WAV 音频。") from exc
+        raise ValueError(Text("error.wavInvalid")) from exc
     samples = np.frombuffer(frames, dtype="<i2").reshape(-1, channels)
     return samples.astype(np.float32).mean(axis=1) / 32768.0, rate
 
@@ -39,7 +47,7 @@ def resample(samples, source_rate, rate=RATE):
 def pcm16(samples):
     samples = np.asarray(samples, dtype=np.float32).reshape(-1)
     if not samples.size or not np.isfinite(samples).all():
-        raise ValueError("模型没有返回可用音频。")
+        raise ValueError(Text("error.noAudio"))
     return np.rint(np.clip(samples, -1, 32767 / 32768) * 32768).astype("<i2").tobytes()
 
 

@@ -1,20 +1,24 @@
+from html import escape
 import mimetypes
 from pathlib import Path
+import secrets
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from . import messages
 from .audio import MAX_SAMPLE_BYTES
 from .database import RunnerError
+from .messages import Text, render
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Key = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
-Text = Annotated[str, StringConstraints(min_length=1, max_length=4096)]
+Spoken = Annotated[str, StringConstraints(min_length=1, max_length=4096)]
 Note = Annotated[str, Field(default="", max_length=4096)]
 PathText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 
@@ -29,7 +33,7 @@ class VoiceRef(Body):
 
 class Speech(Body):
     model: Key
-    input: Text
+    input: Spoken
     voice: Key | VoiceRef
     speed: float = Field(default=1.0, ge=0.25, le=4.0)
     response_format: Literal["mp3", "wav", "pcm"] = "mp3"
@@ -59,7 +63,9 @@ class Generate(Body):
     model_id: Key
     runtime: Runtime
     params: dict[str, Any]
-    input: Text
+    input: Spoken
+    # Empty for a new random seed; a recorded seed renders the same audio again.
+    seed: int | None = Field(default=None, ge=0, le=2**31 - 2)
 
 
 class Location(Body):
@@ -71,20 +77,29 @@ class ScanApply(Body):
     model_ids: list[Key]
 
 
+def language(request: Request):
+    """The language a request asks for. The admin page states its own; other clients get their Accept-Language
+    or, without one, the language of this computer."""
+    return messages.negotiate(request.headers.get("accept-language"), messages.default)
+
+
+def error(request, message, code, status, **extra):
+    return JSONResponse({"error": {"message": render(message, language(request)), "code": code,
+                                   "type": "server_error" if status >= 500 else "invalid_request_error", **extra}},
+                        status_code=status)
+
+
 def _errors(app):
     @app.exception_handler(RunnerError)
     async def runner_error(request, exc):
-        return JSONResponse({"error": {"message": str(exc), "code": exc.code,
-                                       "type": "server_error" if exc.status >= 500 else "invalid_request_error"}},
-                            status_code=exc.status)
+        return error(request, exc.message, exc.code, exc.status)
 
     @app.exception_handler(RequestValidationError)
     async def request_error(request, exc):
         problem = exc.errors()[0]
         parameter = ".".join(str(part) for part in problem["loc"] if part != "body")
-        return JSONResponse({"error": {"message": f"{parameter or '请求'}：{problem['msg']}",
-                                       "type": "invalid_request_error", "code": "invalid_request", "param": parameter}},
-                            status_code=400)
+        return error(request, Text("error.invalidField", field=parameter or Text("error.request"), detail=problem["msg"]),
+                     "invalid_request", 400, param=parameter)
 
 
 def public_api(runner):
@@ -99,8 +114,8 @@ def public_api(runner):
         return {"object": "list", "data": runner.list_models()}
 
     @routes.get("/v1/audio/voices")
-    def voices():
-        return {"object": "list", "data": runner.list_voices()}
+    def voices(request: Request):
+        return {"object": "list", "data": render(runner.list_voices(), language(request))}
 
     @routes.post("/v1/audio/speech")
     def speech(payload: Speech):
@@ -114,9 +129,9 @@ def admin_api(runner):
     routes = APIRouter(prefix="/admin/api")
 
     @routes.get("/state")
-    def state():
+    def state(request: Request):
         settings = runner.settings
-        return runner.state() | {
+        return render(runner.state(), language(request)) | {
             "service": {"data_dir": str(settings.root), "models_dir": str(settings.models_dir),
                         "url": f"http://127.0.0.1:{settings.port}",
                         "lan_url": f"http://{settings.lan_host}:{settings.lan_port}" if settings.lan_host else None},
@@ -226,6 +241,80 @@ class Page(StaticFiles):
         return response
 
 
+def admin_cookie(settings):
+    # Cookies are kept per host, not per port, so services on other ports need cookies of their own.
+    return f"tts-admin-{settings.port}"
+
+
+def admin_url(settings):
+    """The address that opens the admin page: it carries the token, which the page trades for a cookie."""
+    return f"http://127.0.0.1:{settings.port}/?token={settings.admin_token()}"
+
+
+# What a browser without the token may load: the page that says how to get in, and what it looks like.
+GATE_ASSETS = ("/style.css", "/theme.js")
+BRAND = "M5 10v4M9 6v12M13 9v6M17 4v16M21 10v4"
+
+
+def gate_page(request, settings, rejected):
+    """The page a browser sees without the admin token, styled like the admin page and in its language.
+    rejected: a token was given but is not the current one, for example after the token file was deleted."""
+    language_code = language(request)
+    say = lambda key: escape(render(Text(key), language_code))
+    address = escape(f"http://127.0.0.1:{settings.port}/?token=…")
+    return HTMLResponse(f"""<!doctype html>
+<html lang="{'zh-CN' if language_code == 'zh' else 'en'}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{say("gate.title")} · TTS Faster Runner</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="gate">
+  <main class="card gate-card">
+    <p class="brand"><span class="brand-mark" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="{BRAND}"/></svg></span><span>TTS Faster Runner</span></p>
+    <h1>{say("gate.title")}</h1>
+    <p>{say("gate.invalid" if rejected else "gate.missing")}</p>
+    <div class="command"><code>{address}</code></div>
+    <p>{say("gate.remember")}</p>
+    <p class="hint">{say("gate.lost")}</p>
+  </main>
+</body>
+</html>
+""", status_code=401)
+
+
+def _guard_admin(app, runner):
+    """Everything but the client API needs the admin token. The link printed at start carries it once; the response
+    stores it in a cookie and drops it from the address. Admin API calls must also come from the admin page itself."""
+    token = runner.settings.admin_token().encode()
+    cookie = admin_cookie(runner.settings)
+
+    def matches(value):
+        return secrets.compare_digest((value or "").encode(), token)
+
+    @app.middleware("http")
+    async def check_admin(request: Request, call_next):
+        path = request.url.path
+        if path == "/health" or path.startswith("/v1/") or path in GATE_ASSETS:
+            return await call_next(request)
+        given = request.query_params.get("token")
+        if given is not None and matches(given):
+            response = RedirectResponse(path, status_code=303)
+            response.set_cookie(cookie, token.decode(), max_age=400 * 86400, httponly=True, samesite="strict")
+            return response
+        stored = request.cookies.get(cookie)
+        if not matches(stored):
+            if path.startswith("/admin/"):
+                return error(request, Text("error.unauthorized"), "unauthorized", 401)
+            return gate_page(request, runner.settings, rejected=given is not None or stored is not None)
+        origin = request.headers.get("origin")
+        if path.startswith("/admin/api/") and origin and origin != f"{request.url.scheme}://{request.url.netloc}":
+            return error(request, Text("error.origin"), "invalid_origin", 403)
+        return await call_next(request)
+
+
 def create_app(runner, *, admin=False):
     app = FastAPI(title="TTS Faster Runner", docs_url=None, redoc_url=None,
                   openapi_url="/admin/openapi.json" if admin else None)
@@ -234,17 +323,9 @@ def create_app(runner, *, admin=False):
     if not admin:
         return app
 
+    _guard_admin(app, runner)
+    # Added last, so it runs first: requests for other host names (DNS rebinding) stop before anything else.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
-
-    @app.middleware("http")
-    async def check_admin_origin(request: Request, call_next):
-        origin = request.headers.get("origin")
-        local_origin = f"{request.url.scheme}://{request.url.netloc}"
-        if request.url.path.startswith("/admin/api/") and origin and origin != local_origin:
-            return JSONResponse({"error": {"message": "请在本机管理页面操作。", "code": "invalid_origin",
-                                           "type": "invalid_request_error"}}, status_code=403)
-        return await call_next(request)
-
     app.include_router(admin_api(runner))
     # Module scripts need a JavaScript type; some Windows registries map .js to text/plain.
     mimetypes.add_type("text/javascript", ".js")

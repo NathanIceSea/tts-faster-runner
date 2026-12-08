@@ -2,6 +2,7 @@
 
 Run as `python -m tts_faster_runner.probe <backend>`; it prints one JSON line. Each layer reports
 its own state and version: the backend package, the framework under it and the libraries it imports.
+Messages travel as message keys (see messages.dump), so the service can word them in any language.
 """
 import importlib.metadata as metadata
 import importlib.util
@@ -11,6 +12,8 @@ import platform
 import re
 import subprocess
 import sys
+
+from .messages import Joined, Text, describe, dump
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -61,14 +64,17 @@ def _version(name):
 
 
 def ggml():
+    """qwentts.cpp runs only on CUDA, so a build without CUDA offers no device at all, whatever cards are present."""
     from qwentts_cpp import QwenLibrary
     library = QwenLibrary()
-    devices = [{"id": gpu["id"], "name": gpu["name"]} for gpu in nvidia_gpus()]
-    if not devices:
-        raise RuntimeError("没有检测到 NVIDIA 显卡")
     version = library.version() if callable(library.version) else library.version
     major = library.cuda_major() if callable(library.cuda_major) else library.cuda_major
-    return {"version": str(version), "build": f"CUDA {major}" if major else "CPU", "devices": devices}
+    if not major:
+        raise RuntimeError(Text("probe.ggmlWithoutCuda"))
+    devices = [{"id": gpu["id"], "name": gpu["name"]} for gpu in nvidia_gpus()]
+    if not devices:
+        raise RuntimeError(Text("probe.noNvidia"))
+    return {"version": str(version), "build": f"CUDA {major}", "devices": devices}
 
 
 def pytorch():
@@ -88,9 +94,9 @@ def check(backend):
     try:
         framework = {"state": "ready", **FRAMEWORK_CHECKS[backend.framework]()}
     except ModuleNotFoundError as exc:
-        framework = {"state": "unavailable", "message": f"未安装 {exc.name}"}
+        framework = {"state": "unavailable", "message": dump(Text("probe.notInstalled", name=exc.name))}
     except Exception as exc:
-        framework = {"state": "unavailable", "message": str(exc) or type(exc).__name__}
+        framework = {"state": "unavailable", "message": dump(describe(exc))}
     libraries = []
     for library in backend.libraries:
         missing = [module for module in library.modules if importlib.util.find_spec(module) is None]
@@ -99,17 +105,17 @@ def check(backend):
         libraries.append({"id": library.id, "state": "missing" if missing else "ready",
                           "version": " · ".join(versions), "missing": missing})
     installed = importlib.util.find_spec(backend.module) is not None
-    problems = [] if installed else [f"未安装 {backend.package}"]
+    problems = [] if installed else [Text("probe.notInstalled", name=backend.package)]
     if framework["state"] != "ready":
-        problems.append("运行框架不可用")
+        problems.append(Text("probe.frameworkUnavailable"))
     required = [library.label for library, report in zip(backend.libraries, libraries)
                 if not library.languages and report["state"] != "ready"]
     if required:
-        problems.append("缺少 " + "、".join(required))
+        problems.append(Text("probe.missingLibraries", libraries=Joined(required)))
     return {
         "python": sys.executable,
         "backend": {"state": "unavailable" if problems else "ready", "version": _version(backend.package) or "",
-                    "installed": installed, "message": "；".join(problems)},
+                    "installed": installed, "message": dump(Joined(problems, "clauses")) if problems else ""},
         "framework": framework, "libraries": libraries,
     }
 

@@ -3,13 +3,14 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
+from .messages import Text
+
 QWEN_REPO = "Serveurperso/Qwen3-TTS-GGUF"
 QWEN_REVISION = "b7ee2e8c7459c3bea99da23e3d178125a7d1713c"
-QWEN_LANGUAGES = (
-    ("Chinese", "汉语"), ("English", "英语"), ("Japanese", "日语"), ("Korean", "韩语"),
-    ("German", "德语"), ("French", "法语"), ("Russian", "俄语"), ("Portuguese", "葡萄牙语"),
-    ("Spanish", "西班牙语"), ("Italian", "意大利语"),
-)
+# Language values are the model's own; their names are translated by key, so Qwen3-TTS "Chinese" (汉语) and
+# Kokoro "z" (普通话) stay different values.
+QWEN_LANGUAGES = ("Chinese", "English", "Japanese", "Korean", "German", "French", "Russian", "Portuguese",
+                  "Spanish", "Italian")
 QWEN_SPEAKERS = (
     ("vivian", "Vivian"), ("serena", "Serena"), ("uncle_fu", "Uncle Fu"), ("dylan", "Dylan"),
     ("eric", "Eric"), ("ryan", "Ryan"), ("aiden", "Aiden"), ("ono_anna", "Ono Anna"), ("sohee", "Sohee"),
@@ -22,7 +23,7 @@ QWEN_FILE_SIZES = {
     "qwen-talker-1.7b-voicedesign-Q8_0.gguf": 2042833824, "qwen-talker-1.7b-voicedesign-Q4_K_M.gguf": 1182630816,
     "qwen-tokenizer-12hz-Q8_0.gguf": 291150624, "qwen-tokenizer-12hz-Q4_K_M.gguf": 254974752,
 }
-KOKORO_LANGUAGES = (("z", "普通话"), ("a", "美式英语"), ("b", "英式英语"))
+KOKORO_LANGUAGES = ("z", "a", "b")
 # Default preview text for each language value, so a voice can be heard before anything is typed.
 CHINESE_SAMPLE = "清晨六点，山谷里响起了钟声。雾气慢慢散开，远处的村庄露出了屋顶。"
 ENGLISH_SAMPLE = "At six in the morning, a bell rang across the valley, and the mist slowly lifted from the village."
@@ -51,14 +52,14 @@ class Framework:
     label: str
     devices: tuple[str, ...]
     # Shown beside graphics cards this framework cannot use.
-    unusable_help: str = ""
+    unusable_help: Text | None = None
 
 
 @dataclass(frozen=True)
 class Library:
     """Something a backend imports besides its framework. Empty languages means the backend needs it."""
     id: str
-    label: str
+    label: str | Text
     modules: tuple[str, ...]
     install: str
     languages: tuple[str, ...] = ()
@@ -78,14 +79,14 @@ class Backend:
 
 FRAMEWORKS = {
     "ggml": Framework("ggml", "GGML", ("cuda",)),
-    "pytorch": Framework("pytorch", "PyTorch", ("cpu", "cuda"), "需要安装 CUDA 版 PyTorch"),
+    "pytorch": Framework("pytorch", "PyTorch", ("cpu", "cuda"), Text("framework.pytorch.unusable")),
 }
 NUMPY = Library("numpy", "NumPy", ("numpy",), "pip install numpy")
 SCIPY = Library("scipy", "SciPy", ("scipy",), "pip install scipy")
 MISAKI = Library("misaki", "misaki", ("misaki",), 'pip install "misaki==0.9.4"')
-MISAKI_ZH = Library("misaki-zh", "misaki 中文依赖", ("jieba", "pypinyin", "cn2an"), 'pip install "misaki[zh]==0.9.4"', ("z",))
-MISAKI_EN = Library("misaki-en", "misaki 英语依赖", ("spacy", "num2words"), 'pip install "misaki[en]==0.9.4"', ("a", "b"))
-SPACY_EN = Library("en-core-web-sm", "spaCy 英语模型", ("en_core_web_sm",), "spacy download en_core_web_sm", ("a", "b"))
+MISAKI_ZH = Library("misaki-zh", Text("library.misaki-zh"), ("jieba", "pypinyin", "cn2an"), 'pip install "misaki[zh]==0.9.4"', ("z",))
+MISAKI_EN = Library("misaki-en", Text("library.misaki-en"), ("spacy", "num2words"), 'pip install "misaki[en]==0.9.4"', ("a", "b"))
+SPACY_EN = Library("en-core-web-sm", Text("library.en-core-web-sm"), ("en_core_web_sm",), "spacy download en_core_web_sm", ("a", "b"))
 BACKENDS = {
     "qwentts": Backend("qwentts", "qwentts.cpp", "ggml", "realtimetts-qwen-native", "qwentts_cpp",
                        'pip install "realtimetts-qwen-native[cuda12]==0.2.3"', (NUMPY, SCIPY)),
@@ -112,11 +113,14 @@ class FileSpec:
 class Param:
     key: str
     kind: str
-    label: str
     required: bool = False
-    options: tuple[tuple[str, str], ...] = ()
-    help: str = ""
-    placeholder: str = ""
+    options: tuple[tuple[str, Text], ...] = ()
+    help: Text | None = None
+    placeholder: Text | None = None
+
+    @property
+    def label(self):
+        return Text("param." + self.key)
 
 
 @dataclass(frozen=True)
@@ -177,25 +181,24 @@ class Model:
             "id": self.id, "name": self.name, "family": self.family.id, "family_name": self.family.name,
             "variant": self.variant, "format": self.format, "quantization": self.quantization,
             "size": self.size, "backends": list(self.backends),
-            "files": [{"role": spec.role, "path": spec.path, "size": spec.size} for spec in self.files],
+            "files": [{"role": spec.role, "label": Text("fileRole." + spec.role), "path": spec.path, "size": spec.size}
+                      for spec in self.files],
             "params": [{"key": p.key, "kind": p.kind, "label": p.label, "required": p.required,
                         "options": [{"value": value, "label": label} for value, label in p.options],
-                        "help": p.help, "placeholder": p.placeholder} for p in self.params],
+                        "help": p.help or "", "placeholder": p.placeholder or ""} for p in self.params],
         }
 
 
-def language(options):
-    return Param("language", "choice", "语言", True, options)
+def language(values):
+    return Param("language", "choice", True, tuple((value, Text("language." + value)) for value in values))
 
 
-SPEAKER = Param("speaker", "speaker", "内置音色", True)
-REFERENCE = Param("sample_id", "sample", "参考音", True)
-SPEAKER_ONLY = Param("speaker_only", "flag", "仅使用音色",
-                     help="只提取参考音的音色，不结合逐字稿模仿发音和节奏。")
-DESIGN = Param("instructions", "text", "声音描述", True,
-               placeholder="例如：温和沉稳的中年男声，语速适中，略带磁性。")
-STYLE = Param("instructions", "text", "声音描述", False, help="可选，用来调整内置音色的语气和风格。",
-              placeholder="例如：用轻快、带笑意的语气说话。")
+SPEAKER = Param("speaker", "speaker", True)
+REFERENCE = Param("sample_id", "sample", True)
+SPEAKER_ONLY = Param("speaker_only", "flag", help=Text("param.speaker_only.help"))
+DESIGN = Param("instructions", "text", True, placeholder=Text("param.instructions.design.placeholder"))
+STYLE = Param("instructions", "text", False, help=Text("param.instructions.style.help"),
+              placeholder=Text("param.instructions.style.placeholder"))
 
 
 def qwen_models(size, kind):

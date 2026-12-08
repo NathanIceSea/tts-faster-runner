@@ -5,6 +5,8 @@ from pathlib import Path
 import sqlite3
 import uuid
 
+from .messages import Text
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, transcript TEXT NOT NULL, note TEXT NOT NULL,
@@ -33,8 +35,11 @@ def now():
 
 
 class RunnerError(Exception):
+    """A failure to report to whoever asked. The message is a Text, put into words when the response is written."""
+
     def __init__(self, message, code="invalid_request", status=400):
         super().__init__(message)
+        self.message = message
         self.code = code
         self.status = status
 
@@ -77,7 +82,7 @@ class Database:
         assert table in COLUMNS
         row = db.execute(f"SELECT * FROM {table} WHERE id=?", (key,)).fetchone()
         if row is None:
-            raise RunnerError("所选项目不存在。", "not_found", 404)
+            raise RunnerError(Text("error.notFound"), "not_found", 404)
         return _decode(row)
 
     def add(self, table, data, db, key=None):
@@ -101,7 +106,7 @@ class Database:
         try:
             db.execute(f"DELETE FROM {table} WHERE id=?", (key,))
         except sqlite3.IntegrityError as exc:
-            raise RunnerError("这个项目仍在使用中。", "in_use", 409) from exc
+            raise RunnerError(Text("error.inUse"), "in_use", 409) from exc
 
     def locations(self, db):
         return {row["model_id"]: json.loads(row["paths"]) for row in db.execute("SELECT * FROM locations")}

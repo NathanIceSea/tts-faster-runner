@@ -1,13 +1,18 @@
 import re
 import unicodedata
 
+from .messages import Text
+
+# Letters of alphabets that separate words with spaces: Latin with its accented forms, Greek and Cyrillic.
+# Han, kana and other scripts without spaces are left out, or a whole sentence would count as one word.
+LETTER = "A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u0370-\u03FF\u0400-\u04FF"
 PROTECTED = re.compile(
     r"https?://[^\s<>'“”《》，。！？；、）]+"
     r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
     r"|(?i:\b(?:Mr|Mrs|Ms|Dr|Prof|e\.g|i\.e)\.)"
     r"|[A-Za-z0-9]+(?:(?:[.\-:/][A-Za-z0-9]+)+)"
     r"|\d+(?:[，,]\d{3})+(?:\.\d+)?"
-    r"|[A-Za-z]+(?:['’-][A-Za-z]+)*"
+    rf"|[{LETTER}]+(?:['’-][{LETTER}]+)*"
 )
 STRONG = set("。！？.!?…")
 CLAUSE = set("；;：:，,、")
@@ -18,11 +23,11 @@ def plan_text(text, limit):
     """Prefer natural breaks while keeping protected spans and punctuation."""
     text = unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text or not any(ch.isalnum() for ch in text):
-        raise ValueError("请输入要朗读的文字。")
+        raise ValueError(Text("error.textEmpty"))
     blocked = bytearray(len(text) + 1)
     for match in PROTECTED.finditer(text):
         if match.end() - match.start() > limit:
-            raise ValueError("有一段网址、数字或连续字符过长，请缩短后重试。")
+            raise ValueError(Text("error.textSpanTooLong"))
         blocked[match.start() + 1:match.end()] = b"\x01" * (match.end() - match.start() - 1)
     segments = []
     start = 0

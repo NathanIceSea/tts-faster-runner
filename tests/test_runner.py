@@ -1,19 +1,26 @@
 import io
+from pathlib import Path
+import re
+import socket
 import struct
+import sys
+import types
 import wave
 
 from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 
-from tts_faster_runner import service
-from tts_faster_runner.api import create_app
+from tts_faster_runner import cli, messages, probe as probes, service
+from tts_faster_runner.api import admin_cookie, create_app
 from tts_faster_runner.audio import RATE, pcm16, wav_bytes
 from tts_faster_runner.catalog import BACKENDS, FileSpec, MODELS, Model
 from tts_faster_runner.config import Settings
 from tts_faster_runner.inference import RollingLog
-from tts_faster_runner.service import Runner
+from tts_faster_runner.messages import Text
+from tts_faster_runner.service import Runner, partial_name
 from tts_faster_runner.text import plan_text
+from tts_faster_runner.worker import token_phonemes
 
 BASE_Q8 = "qwen3-tts-12hz-0.6b-base-gguf-q8_0"
 LARGE_Q8 = "qwen3-tts-12hz-1.7b-base-gguf-q8_0"
@@ -32,6 +39,9 @@ class StubAudio:
 
     def loaded(self):
         return {}
+
+    def release(self, model_id):
+        self.released = model_id
 
     def close(self):
         pass
@@ -75,8 +85,12 @@ def server(tmp_path):
     inference = StubAudio()
     runner = Runner(Settings.read(tmp_path / "data"), inference, probe, hardware)
     runner.detect(wait=True)
+    client = TestClient(create_app(runner, admin=True), base_url="http://127.0.0.1:17800",
+                        headers={"Accept-Language": "zh"})
+    # The admin page is opened through the printed link, which trades the token for a cookie.
+    client.get("/?token=" + runner.settings.admin_token())
     try:
-        yield TestClient(create_app(runner, admin=True), base_url="http://127.0.0.1:17800"), runner, inference
+        yield client, runner, inference
     finally:
         runner.close()
 
@@ -168,7 +182,7 @@ def test_voice_generation_and_sample_flow(server, tmp_path):
     origin = sample["origin"]
     assert sample["source"] == "generated" and not {"voice_id", "voice_name", "edited"} & set(origin)
     assert origin["model_id"] == DESIGN_Q8 and origin["seed"] == first["seed"]
-    assert ["语言", "汉语"] in origin["summary"]
+    assert origin["sample_name"] is None and origin["created_at"] == first["created_at"]
     assert client.get(f"/admin/api/samples/{sample['id']}/audio").content.startswith(b"RIFF")
     again = ok(client.post("/admin/api/voices", json={"name": "设计结果", **{key: origin[key] for key in config}}))
     assert again["params"] == design["params"]
@@ -217,7 +231,8 @@ def test_unavailable_voices_are_hidden_from_clients(server, tmp_path):
     }))
     assert [item["id"] for item in ok(client.get("/v1/audio/voices"))["data"]] == [voice["id"]]
     ready = runner.backends["qwentts"]
-    runner.backends["qwentts"] = ready | {"unavailable_languages": {"English": "spaCy 英语模型"}}
+    runner.backends["qwentts"] = ready | {"unavailable_languages": {"English": "en-core-web-sm"},
+                                          "libraries": [{"id": "en-core-web-sm", "label": "spaCy 英语模型"}]}
     assert ok(client.get("/admin/api/state"))["voices"][0]["problem"] == "英语需要 spaCy 英语模型"
     runner.backends["qwentts"] = ready | {"devices": []}
     state = ok(client.get("/admin/api/state"))
@@ -239,12 +254,12 @@ def test_environment_is_reported_layer_by_layer(server):
         "libraries": libraries}, "unused")
     assert view["framework"]["label"] == "PyTorch" and view["devices"] == [{"id": "cpu", "name": "CPU"}]
     # A missing optional library blocks only the languages it serves, not the backend.
-    assert view["state"] == "ready" and view["unavailable_languages"] == {"a": "spaCy 英语模型", "b": "spaCy 英语模型"}
+    assert view["state"] == "ready" and view["unavailable_languages"] == {"a": "en-core-web-sm", "b": "en-core-web-sm"}
     spacy = next(library for library in view["libraries"] if library["id"] == "en-core-web-sm")
-    assert spacy["install"] == '& "C:/py/python.exe" -m spacy download en_core_web_sm' and view["install"] == ""
+    assert spacy["install"] == "& 'C:/py/python.exe' -m spacy download en_core_web_sm" and view["install"] == ""
 
     absent = service.environment_view("qwentts", {"backend": {"state": "unavailable", "installed": False}}, "C:/py.exe")
-    assert absent["install"] == '& "C:/py.exe" -m pip install "realtimetts-qwen-native[cuda12]==0.2.3"'
+    assert absent["install"] == "& 'C:/py.exe' -m pip install \"realtimetts-qwen-native[cuda12]==0.2.3\""
     assert absent["devices"] == [] and absent["framework"]["state"] == "unavailable"
     state = runner.state()
     assert state["hardware"]["cpu"]["threads"] == 8 and state["backends"]["kokoro"]["framework"]["id"] == "pytorch"
@@ -315,6 +330,208 @@ def test_admin_checks_browser_origin(server):
     assert client.get("/admin/api/state", headers={"Origin": str(client.base_url)}).status_code == 200
 
 
+def test_admin_needs_the_token_and_clients_do_not(server):
+    _, runner, _ = server
+    token = runner.settings.admin_token()
+    stranger = TestClient(create_app(runner, admin=True), base_url="http://127.0.0.1:17800")
+    assert stranger.get("/health").status_code == 200 and stranger.get("/v1/models").status_code == 200
+    assert stranger.get("/admin/api/state").json()["error"]["code"] == "unauthorized"
+    assert stranger.get("/js/main.js").status_code == 401
+    # Without the token the browser gets a page that says how to get in, styled like the admin page.
+    gate = stranger.get("/", headers={"Accept-Language": "zh"})
+    assert gate.status_code == 401 and "需要管理令牌" in gate.text and "/?token=…" in gate.text
+    assert stranger.get("/style.css").status_code == stranger.get("/theme.js").status_code == 200
+    wrong = stranger.get("/?token=wrong", headers={"Accept-Language": "en"})
+    assert wrong.status_code == 401 and "has been replaced" in wrong.text and 'lang="en"' in wrong.text
+    assert stranger.get("/?token=非ASCII").status_code == 401
+    # The printed link trades the token for a cookie and leaves an address without it.
+    opened = stranger.get("/?token=" + token, follow_redirects=False)
+    assert opened.status_code == 303 and opened.headers["location"] == "/"
+    assert stranger.cookies.get(admin_cookie(runner.settings)) == token
+    assert stranger.get("/admin/api/state").status_code == 200 and stranger.get("/").status_code == 200
+    # The token outlives a restart, so an open page keeps working.
+    assert Settings.read(runner.settings.root).admin_token() == token
+
+
+def test_messages_follow_the_request_language_and_data_does_not(server, tmp_path):
+    client, runner, _ = server
+    register(client, tmp_path, PRESET_Q8)
+    voice = ok(client.post("/admin/api/voices", json={
+        "name": "内置", "model_id": PRESET_Q8, "runtime": CUDA, "params": {"language": "English", "speaker": "ryan"},
+    }))
+    runner.backends["qwentts"] = runner.backends["qwentts"] | {"devices": []}
+    english = {"Accept-Language": "en-US,en;q=0.9"}
+    state = {language: ok(client.get("/admin/api/state", headers={"Accept-Language": language})) for language in ("zh", "en")}
+    assert state["zh"]["voices"][0]["problem"] == "qwentts.cpp 无法使用 cuda:0"
+    assert state["en"]["voices"][0]["problem"] == "qwentts.cpp cannot use cuda:0"
+    assert state["zh"]["voices"][0]["params"] == state["en"]["voices"][0]["params"] == voice["params"]
+    model = {language: next(m for m in state[language]["models"] if m["id"] == PRESET_Q8) for language in state}
+    assert [p["label"] for p in model["zh"]["params"]] == ["语言", "内置音色"]
+    assert [p["label"] for p in model["en"]["params"]] == ["Language", "Built-in speaker"]
+    assert model["en"]["params"][0]["options"][0] == {"value": "Chinese", "label": "Chinese"}
+    refused = client.post("/v1/audio/speech", headers=english, json={"model": "tts-1", "input": "Hi", "voice": voice["id"]})
+    assert refused.status_code == 409 and refused.json()["error"]["message"] == (
+        "This voice is unavailable: qwentts.cpp cannot use cuda:0")
+    wrong = client.post("/admin/api/voices", headers=english, json={"name": "x", "model_id": "nothing", "runtime": CUDA,
+                                                                     "params": {}})
+    assert wrong.json()["error"]["message"] == "Model not found."
+    assert messages.negotiate("fr-FR, zh-CN;q=0.5, en;q=0.4", "en") == "zh"
+    assert messages.negotiate("", "zh") == "zh" and messages.negotiate("de", "en") == "en"
+
+
+def test_message_catalog_is_complete():
+    assert all(len(pair) == 2 and all(pair) for pair in messages.PAIRS.values())
+    source = Path(service.__file__).parent
+    used = set()
+    for path in source.glob("*.py"):
+        code = path.read_text(encoding="utf-8")
+        # Literal keys; keys built from a prefix ("param." + key) are covered through the catalog below.
+        used.update(re.findall(r'Text\(\s*"([\w.-]*\w)"', code) + re.findall(r'else "([a-z]+\.[A-Za-z]+)"\)', code))
+    for model in MODELS.values():
+        for param in model.params:
+            used.add(param.label.key)
+            used.update(label.key for _, label in param.options)
+            used.update(text.key for text in (param.help, param.placeholder) if text)
+        used.update("fileRole." + spec.role for spec in model.files)
+        used.update("fact." + key for spec in model.files for key, _ in spec.expect if key != "sha256")
+    assert used and not used - set(messages.PAIRS)
+
+
+def test_generations_take_a_seed_and_save_in_one_step(server, tmp_path, monkeypatch):
+    client, runner, inference = server
+    register(client, tmp_path, DESIGN_Q8)
+    config = {"model_id": DESIGN_Q8, "runtime": CUDA, "params": {"language": "Chinese", "instructions": "温和"}}
+    fixed = ok(client.post("/admin/api/generations", json=config | {"input": "你好。", "seed": 1234}))
+    assert fixed["seed"] == 1234 and inference.requests[-1][1]["seed"] == 1234 and fixed["saveable"]
+    assert client.post("/admin/api/generations", json=config | {"input": "你好。", "seed": -1}).status_code == 400
+    sample = ok(client.post(f"/admin/api/generations/{fixed['id']}/save", json={"name": "一", "transcript": "", "note": ""}))
+    assert sample["origin"]["seed"] == 1234 and "saveable" not in sample["origin"]
+    assert ok(client.get("/admin/api/state"))["generations"] == []
+    assert client.post(f"/admin/api/generations/{fixed['id']}/save", json={"name": "二", "transcript": "", "note": ""}).status_code == 404
+
+    # Longer than a sample may be: it can be heard, but the record says it cannot be kept.
+    monkeypatch.setattr(inference, "synthesize", lambda runtime, request: np.zeros(RATE * 121, dtype=np.float32))
+    long = ok(client.post("/admin/api/generations", json=config | {"input": "很长。"}))
+    assert not long["saveable"]
+
+    # Discarding takes the file name from the record: an id that is a path deletes nothing.
+    outside = runner.settings.root / "keep.wav"
+    outside.write_bytes(b"RIFF")
+    for key in ("..%5Ckeep", "..%2Fkeep", "C:%5Ckeep"):
+        client.delete(f"/admin/api/generations/{key}")
+    assert outside.exists()
+
+
+def test_configurations_are_checked_by_type_and_by_detected_devices(server, tmp_path):
+    client, runner, _ = server
+    register(client, tmp_path, BASE_Q8, DESIGN_Q8)
+    sample = upload(client)
+    base = {"name": "克隆", "model_id": BASE_Q8, "runtime": CUDA,
+            "params": {"language": "Chinese", "sample_id": sample["id"], "speaker_only": "false"}}
+    assert client.post("/admin/api/voices", json=base).status_code == 400
+    assert client.post("/admin/api/voices", json=base | {"params": base["params"] | {"language": ["Chinese"]}}).status_code == 400
+    assert client.post("/admin/api/voices", json=base | {"runtime": {"backend": "qwentts", "device": "cuda:7"}}).status_code == 400
+    assert client.post("/admin/api/voices", json=base | {"runtime": {"backend": "qwentts", "device": "cpu"}}).status_code == 400
+    design = {"model_id": DESIGN_Q8, "runtime": CUDA, "params": {"language": "Chinese", "instructions": "x" * 4097}}
+    assert client.post("/admin/api/generations", json=design | {"input": "你好"}).status_code == 400
+    # A configuration that is valid but cannot run now is refused with the reason, as client calls are.
+    runner.backends["qwentts"] = runner.backends["qwentts"] | {"unavailable_languages": {"Chinese": "numpy"}}
+    design["params"]["instructions"] = "温和"
+    refused = client.post("/admin/api/generations", json=design | {"input": "你好"})
+    assert refused.status_code == 409 and refused.json()["error"]["message"] == "这份配置暂时无法生成：汉语需要 NumPy"
+
+
+def test_deleting_model_files_lets_go_of_them_first(server, monkeypatch):
+    client, runner, inference = server
+    model = Model("only", MODELS[BASE_Q8].family, "A", "gguf", "Q8_0", "repo/x", "rev",
+                  (FileSpec("talker", "a.gguf", 3), FileSpec("codec", "c.gguf", 3)), ("qwentts",),
+                  MODELS[BASE_Q8].params, "qwen", 270)
+    monkeypatch.setattr(service, "MODELS", {"only": model})
+    directory = runner._download_dir(model)
+    directory.mkdir(parents=True)
+    (directory / "a.gguf").write_bytes(b"abc")
+    (directory / "c.gguf").mkdir()  # Stands for a file that cannot be deleted.
+    with runner.db.connect(write=True) as db:
+        runner.db.mark_downloaded("only", db)
+    failed = client.delete("/admin/api/models/only/files")
+    assert failed.status_code == 409 and inference.released == "only"
+    with runner.db.connect() as db:
+        assert "only" in runner.db.downloaded(db)
+    (directory / "c.gguf").rmdir()
+    ok(client.delete("/admin/api/models/only/files"))
+    with runner.db.connect() as db:
+        assert "only" not in runner.db.downloaded(db)
+
+
+def test_a_download_always_ends(server, monkeypatch):
+    _, runner, _ = server
+    model = MODELS[BASE_Q8]
+
+    class Finished:
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    def broken(spec, path):
+        raise RuntimeError("disk gone")
+
+    monkeypatch.setattr(service, "check", broken)
+    process = Finished()
+    runner.downloads[model.id] = {"state": "running", "process": process}
+    runner._finish_download(model, process, runner._download_log(model.id))
+    job = runner.downloads[model.id]
+    assert job["state"] == "failed" and "disk gone" in messages.render(job["message"], "en")
+
+    # A newer job is never overwritten by an older one finishing.
+    newer = Finished()
+    runner.downloads[model.id] = {"state": "running", "process": newer}
+    runner._finish_download(model, process, runner._download_log(model.id))
+    assert runner.downloads[model.id]["process"] is newer
+
+
+def test_progress_counts_only_the_models_own_files(server):
+    _, runner, _ = server
+    small, large = MODELS[BASE_Q8], MODELS[LARGE_Q8]
+    cache = runner._download_dir(small) / ".cache" / "huggingface" / "download"
+    cache.mkdir(parents=True)
+    (cache / f"{partial_name(large.files[0].path)}.etag.incomplete").write_bytes(b"x" * 4096)
+    assert runner._progress(small) == 0
+    (cache / f"{partial_name(small.files[0].path)}.etag.incomplete").write_bytes(b"x" * 4096)
+    assert runner._progress(small) > 0
+
+
+def test_a_second_start_leaves_the_running_service_alone(tmp_path, monkeypatch):
+    settings = Settings.read(tmp_path / "data")
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        settings = Settings.read(tmp_path / "data", port=taken.getsockname()[1])
+        monkeypatch.setattr(cli, "Runner", lambda *args: pytest.fail("the data directory was touched"))
+        with pytest.raises(OSError):
+            cli.serve(settings, False)
+
+
+def test_ggml_offers_devices_only_with_cuda(monkeypatch):
+    class Library:
+        version = "1"
+        cuda_major = 0
+
+    monkeypatch.setitem(sys.modules, "qwentts_cpp", types.SimpleNamespace(QwenLibrary=Library))
+    monkeypatch.setattr(probes, "nvidia_gpus", lambda: [{"id": "cuda:0", "name": "GPU"}])
+    with pytest.raises(RuntimeError) as failure:
+        probes.ggml()
+    assert messages.render(messages.describe(failure.value), "en") == "This GGML build does not support CUDA"
+    Library.cuda_major = 12
+    assert probes.ggml()["devices"] == [{"id": "cuda:0", "name": "GPU"}]
+
+
+def test_english_words_without_phonemes_are_left_out():
+    token = lambda text, phonemes, whitespace: types.SimpleNamespace(text=text, phonemes=phonemes, whitespace=whitespace)
+    tokens = [token("Hello", "həlˈO", " "), token("Zyxq", None, " "), token("world", "wˈɜɹld", "")]
+    assert token_phonemes("unused", tokens) == "həlˈO wˈɜɹld"
+    assert token_phonemes("kept", []) == "kept"
+
+
 def test_natural_breaks_preserve_technical_terms():
     value = "她说：“跑了 3.14 公里。”今天要在 https://example.com/a 查看 OpenAI-compatible 调用示例。"
     parts = plan_text(value, 27)
@@ -322,6 +539,10 @@ def test_natural_breaks_preserve_technical_terms():
     for term in ("3.14", "example.com/a", "OpenAI-compatible", "。”"):
         assert any(term in part for part in parts)
     assert "".join(parts).replace(" ", "") == value.replace(" ", "")
+    # Accented and Cyrillic words stay whole too.
+    french = "Les élèves étudiaient attentivement la littérature française contemporaine."
+    assert {"élèves", "étudiaient", "littérature", "française"} <= set(" ".join(plan_text(french, 14)).split())
+    assert "достопримечательности" in plan_text("Мы осматривали достопримечательности города.", 24)[1]
 
 
 def test_settings_precedence_and_runtime_python(tmp_path, monkeypatch):

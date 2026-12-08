@@ -81,12 +81,12 @@ jobs:
           name: dist
           path: dist
 
-      # A tag that differs from the version in pyproject.toml would publish packages under the wrong name.
+      # A tag that differs from the package's __version__ would publish packages under the wrong name.
       - name: Check the tag matches the package version
         run: |
           version=$(basename dist/*.whl | cut -d- -f2)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match the package version $version in pyproject.toml"
+            echo "::error::Tag $GITHUB_REF_NAME does not match the package version $version (__version__)"
             exit 1
           fi
 

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 
-from tts_faster_runner import cli, messages, probe as probes, service
+from tts_faster_runner import __version__, cli, messages, probe as probes, service
 from tts_faster_runner.api import admin_cookie, create_app
 from tts_faster_runner.audio import RATE, pcm16, wav_bytes
 from tts_faster_runner.catalog import BACKENDS, FileSpec, MODELS, Model, torch_cuda_build as catalog_build
@@ -273,6 +273,7 @@ def test_environment_is_reported_layer_by_layer(server):
     assert absent["devices"] == [] and absent["framework"]["state"] == "unavailable"
     state = runner.state()
     assert state["hardware"]["cpu"]["threads"] == 8 and state["backends"]["kokoro"]["framework"]["id"] == "pytorch"
+    assert ok(server[0].get("/admin/api/state"))["service"]["version"] == __version__
 
 
 def test_deleting_a_download_keeps_shared_files(server, monkeypatch):

@@ -140,7 +140,7 @@ python -m build
 
 `python -m build` 把 sdist 和 wheel 写到 `dist/`。`src/tts_faster_runner/web/` 下的 `.html`、`.css`、`.js` 都随 wheel 发布，新增文件不需要改打包配置。仓库统一使用 LF 换行，`.gitattributes` 在提交时把 Windows 上写出的 CRLF 换回 LF。
 
-发布由版本标签触发。先把 `pyproject.toml` 里的 `version` 改成新版本号并提交，再推送同名的标签，例如版本 0.2.0 对应 `v0.2.0`：
+发布由版本标签触发。先把 `src/tts_faster_runner/__init__.py` 里的 `__version__` 改成新版本号并提交，再推送同名的标签，例如版本 0.2.0 对应 `v0.2.0`：
 
 ```powershell
 git tag v0.2.0
@@ -150,7 +150,7 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-CI 的检查通过后，这次构建的 wheel 和 sdist 发布为同名的 GitHub Release，发布说明由提交记录生成。标签与 `pyproject.toml` 里的版本不一致时不发布。
+CI 的检查通过后，这次构建的 wheel 和 sdist 发布为同名的 GitHub Release，发布说明由提交记录生成。标签与 `__version__` 不一致时不发布。
 
 ## 许可证
 

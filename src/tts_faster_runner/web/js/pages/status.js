@@ -1,4 +1,4 @@
-// 状态: how to reach the service, what is loaded, recent errors, logs and where data lives.
+// 状态: how to reach the service, what is loaded, recent errors, logs, where data lives and the version running.
 
 import {t} from '../i18n.js';
 import {api, deviceLabel, html, modelOf, size, state, time} from '../lib.js';
@@ -29,7 +29,8 @@ function render(root) {
     ${section(t('status.errors'), list(state.errors.map(error => item({title: time(error.time), meta: [error.message]}))))}
     ${section(t('status.logs'), list(logs))}
     ${section(t('status.storage'), list([item({title: t('status.dataDir'), meta: [html`<code>${service.data_dir}</code>`]}),
-      item({title: t('status.modelsDir'), meta: [html`<code>${service.models_dir}</code>`]})]))}`);
+      item({title: t('status.modelsDir'), meta: [html`<code>${service.models_dir}</code>`]})]))}
+    ${section(t('status.version'), list([item({title: 'TTS Faster Runner', meta: ['v' + service.version]})]))}`);
 }
 
 export default {

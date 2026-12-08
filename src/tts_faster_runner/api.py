@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from . import messages
+from . import __version__, messages
 from .audio import MAX_SAMPLE_BYTES
 from .database import RunnerError
 from .messages import Text, render
@@ -132,7 +132,7 @@ def admin_api(runner):
     def state(request: Request):
         settings = runner.settings
         return render(runner.state(), language(request)) | {
-            "service": {"data_dir": str(settings.root), "models_dir": str(settings.models_dir),
+            "service": {"version": __version__, "data_dir": str(settings.root), "models_dir": str(settings.models_dir),
                         "url": f"http://127.0.0.1:{settings.port}",
                         "lan_url": f"http://{settings.lan_host}:{settings.lan_port}" if settings.lan_host else None},
         }

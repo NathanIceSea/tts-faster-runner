@@ -6,7 +6,7 @@ Qwen3-TTS 由推理后端 qwentts.cpp 运行 GGUF 权重，运行框架是随它
 
 ## 安装和运行
 
-需要 Python 3.12 或 3.13。以下命令在项目目录中运行。
+需要 Python 3.12 或 3.13。Kokoro 只能装在 Python 3.12 上，用 Python 3.13 时只安装 Qwen3-TTS，或在 `server.toml` 里为 Kokoro 指定一个单独的 Python 3.12 环境（见「数据位置」）。以下命令在项目目录中运行。
 
 ```powershell
 python -m venv .venv
@@ -102,9 +102,13 @@ kokoro = 'D:\TTS\KokoroRuntime\Scripts\python.exe'
 
 ## 开发
 
+CI 在每次推送到 main 和每个拉取请求时于 GitHub Actions 上运行，在 Windows 上分别用 Python 3.12 和 3.13 跑测试、检查管理界面脚本的语法、构建 sdist 和 wheel，并核对管理界面的每个文件都打进了 wheel。测试用替身代替模型和推理，不需要模型、显卡或推理后端；检查脚本语法需要 Node.js。提交前可以在本机运行同样的检查：
+
 ```powershell
-python -m pip install -e ".[test]"
+python -m pip install -e ".[test]" build
 python -m pytest
-python -m pip install build
+git ls-files '*.js' | ForEach-Object { node --check $_ }
 python -m build
 ```
+
+`python -m build` 把 sdist 和 wheel 写到 `dist/`。`src/tts_faster_runner/web/` 下的 `.html`、`.css`、`.js` 都随 wheel 发布，新增文件不需要改打包配置。仓库统一使用 LF 换行，`.gitattributes` 在提交时把 Windows 上写出的 CRLF 换回 LF。

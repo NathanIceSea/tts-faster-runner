@@ -1,0 +1,2 @@
+# The repository keeps LF line endings. Editors and tools on Windows may write CRLF; Git turns it back into LF on commit.
+* text=auto eol=lf

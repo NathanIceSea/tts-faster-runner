@@ -1,0 +1,58 @@
+# Checks every push to main and every pull request: the tests, the admin page scripts and the built package.
+# The tests replace models and inference with stand-ins, so no model, GPU or inference backend is installed here.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # The service is made for Windows: its install commands are PowerShell and its default paths are Windows paths.
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    defaults:
+      run:
+        # Git Bash stops at the first failing command; the PowerShell wrapper only looks at the last one.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: python -m pip install -e ".[test]" build
+
+      - name: Test
+        run: python -m pytest
+
+      - name: Check admin page scripts
+        run: git ls-files '*.js' | xargs -n 1 node --check
+
+      - name: Build
+        run: python -m build
+
+      # The wheel is built from the sdist, so this also covers what the sdist carries.
+      - name: Check the wheel carries the admin page
+        run: |
+          python - <<'EOF'
+          import glob, subprocess, zipfile
+          names = set(zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist())
+          files = subprocess.run(["git", "ls-files", "src/tts_faster_runner/web"],
+                                 capture_output=True, text=True, check=True).stdout.split()
+          missing = [path for path in files if path.removeprefix("src/") not in names]
+          if missing:
+              raise SystemExit("Missing from the wheel: " + ", ".join(missing))
+          print(f"The wheel carries all {len(files)} admin page files.")
+          EOF

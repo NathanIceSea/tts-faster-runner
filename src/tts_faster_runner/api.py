@@ -102,12 +102,20 @@ def _errors(app):
                      "invalid_request", 400, param=parameter)
 
 
-def public_api(runner):
+def health_api():
+    """Served on both ports: the admin page checks that the service is up, and so can a client."""
     routes = APIRouter()
 
     @routes.get("/health")
     def health():
         return {"status": "ok"}
+
+    return routes
+
+
+def public_api(runner):
+    """The OpenAI-compatible client API, served on its own port without authentication."""
+    routes = APIRouter()
 
     @routes.get("/v1/models")
     def models():
@@ -133,8 +141,8 @@ def admin_api(runner):
         settings = runner.settings
         return render(runner.state(), language(request)) | {
             "service": {"version": __version__, "data_dir": str(settings.root), "models_dir": str(settings.models_dir),
-                        "url": f"http://127.0.0.1:{settings.port}",
-                        "lan_url": f"http://{settings.lan_host}:{settings.lan_port}" if settings.lan_host else None},
+                        "url": f"http://127.0.0.1:{settings.api_port}",
+                        "lan_url": f"http://{settings.lan_host}:{settings.api_port}" if settings.lan_host else None},
         }
 
     @routes.post("/backends/detect", status_code=202)
@@ -246,9 +254,9 @@ def admin_cookie(settings):
     return f"tts-admin-{settings.port}"
 
 
-def admin_url(settings):
-    """The address that opens the admin page: it carries the token, which the page trades for a cookie."""
-    return f"http://127.0.0.1:{settings.port}/?token={settings.admin_token()}"
+def admin_url(settings, host="127.0.0.1"):
+    """An address that opens the admin page: it carries the token, which the page trades for a cookie."""
+    return f"http://{host}:{settings.port}/?token={settings.admin_token()}"
 
 
 # What a browser without the token may load: the page that says how to get in, and what it looks like.
@@ -256,12 +264,13 @@ GATE_ASSETS = ("/style.css", "/theme.js")
 BRAND = "M5 10v4M9 6v12M13 9v6M17 4v16M21 10v4"
 
 
-def gate_page(request, settings, rejected):
+def gate_page(request, rejected):
     """The page a browser sees without the admin token, styled like the admin page and in its language.
     rejected: a token was given but is not the current one, for example after the token file was deleted."""
     language_code = language(request)
     say = lambda key: escape(render(Text(key), language_code))
-    address = escape(f"http://127.0.0.1:{settings.port}/?token=…")
+    # The address the browser used, so a page opened over the network shows the one that works from there.
+    address = escape(f"{request.url.scheme}://{request.url.netloc}/?token=…")
     return HTMLResponse(f"""<!doctype html>
 <html lang="{'zh-CN' if language_code == 'zh' else 'en'}">
 <head>
@@ -286,8 +295,9 @@ def gate_page(request, settings, rejected):
 
 
 def _guard_admin(app, runner):
-    """Everything but the client API needs the admin token. The link printed at start carries it once; the response
-    stores it in a cookie and drops it from the address. Admin API calls must also come from the admin page itself."""
+    """Everything on the admin port needs the admin token. The link printed at start carries it once; the response
+    stores it in a cookie and drops it from the address. Admin API calls must also come from the admin page itself:
+    the same scheme, host and port, so no other site or service on the same host can act through the browser."""
     token = runner.settings.admin_token().encode()
     cookie = admin_cookie(runner.settings)
 
@@ -297,6 +307,7 @@ def _guard_admin(app, runner):
     @app.middleware("http")
     async def check_admin(request: Request, call_next):
         path = request.url.path
+        # The client API is not served here: its paths answer 404 rather than ask for a token.
         if path == "/health" or path.startswith("/v1/") or path in GATE_ASSETS:
             return await call_next(request)
         given = request.query_params.get("token")
@@ -308,24 +319,37 @@ def _guard_admin(app, runner):
         if not matches(stored):
             if path.startswith("/admin/"):
                 return error(request, Text("error.unauthorized"), "unauthorized", 401)
-            return gate_page(request, runner.settings, rejected=given is not None or stored is not None)
+            return gate_page(request, rejected=given is not None or stored is not None)
         origin = request.headers.get("origin")
         if path.startswith("/admin/api/") and origin and origin != f"{request.url.scheme}://{request.url.netloc}":
             return error(request, Text("error.origin"), "invalid_origin", 403)
         return await call_next(request)
 
 
+def _guard_loopback_names(app):
+    """On the loopback address the client API answers only to this computer's own names, so a web page cannot reach
+    it by pointing its own name at 127.0.0.1 (DNS rebinding). Over the network clients may use any name."""
+    @app.middleware("http")
+    async def check_host(request: Request, call_next):
+        if request.scope["server"][0] == "127.0.0.1" and request.url.hostname not in ("127.0.0.1", "localhost"):
+            return PlainTextResponse("Invalid host header", status_code=400)
+        return await call_next(request)
+
+
 def create_app(runner, *, admin=False):
+    """The admin page with its API (admin=True), or the client API. Each is served on its own port."""
     app = FastAPI(title="TTS Faster Runner", docs_url=None, redoc_url=None,
                   openapi_url="/admin/openapi.json" if admin else None)
-    app.include_router(public_api(runner))
+    app.include_router(health_api())
     _errors(app)
     if not admin:
+        app.include_router(public_api(runner))
+        _guard_loopback_names(app)
         return app
 
     _guard_admin(app, runner)
     # Added last, so it runs first: requests for other host names (DNS rebinding) stop before anything else.
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", *runner.settings.hosts])
     app.include_router(admin_api(runner))
     # Module scripts need a JavaScript type; some Windows registries map .js to text/plain.
     mimetypes.add_type("text/javascript", ".js")

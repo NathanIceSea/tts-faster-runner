@@ -82,7 +82,7 @@ PAIRS = {
     # Request errors
     "error.request": ("请求", "Request"),
     "error.invalidField": ("{field}：{detail}", "{field}: {detail}"),
-    "error.origin": ("请在本机管理页面操作。", "Use the admin page on this computer."),
+    "error.origin": ("请在管理页面操作。", "Use the admin page."),
     "error.unauthorized": ("需要管理令牌。请用启动服务时命令行打印的地址打开管理页面。",
                            "Admin token required. Open the admin page with the address the service printed when it started."),
 
@@ -221,19 +221,19 @@ PAIRS = {
     # Settings
     "config.port": ("端口必须为 1 至 65535 之间的整数。", "Ports must be whole numbers from 1 to 65535."),
     "config.lanHost": ("请使用这台电脑在局域网中的 IPv4 地址。", "Use this computer’s IPv4 address on the local network."),
-    "config.samePorts": ("管理端口和局域网 API 端口需要使用不同的值。", "The admin port and the LAN API port must differ."),
+    "config.samePorts": ("管理端口和 API 端口需要使用不同的值。", "The admin port and the API port must differ."),
 
     # Command line
     "cli.description": ("本地语音合成服务", "Local speech synthesis service"),
     "cli.serve": ("启动管理页面和 TTS API", "Start the admin page and the TTS API"),
     "cli.dataDir": ("数据目录", "Data directory"),
     "cli.port": ("管理端口", "Admin port"),
-    "cli.lanHost": ("允许手机接入的电脑 IPv4 地址", "This computer’s IPv4 address for phones on the local network"),
-    "cli.lanPort": ("局域网 API 端口", "LAN API port"),
+    "cli.apiPort": ("API 端口", "API port"),
+    "cli.lanHost": ("管理页面和 API 同时监听的局域网 IPv4 地址", "Local network IPv4 address the admin page and the API also listen on"),
     "cli.open": ("启动后打开浏览器", "Open the browser after starting"),
     "cli.admin": ("管理页面 {url}", "Admin page {url}"),
     "cli.data": ("数据目录 {path}", "Data directory {path}"),
-    "cli.lan": ("局域网 API {url}", "LAN API {url}"),
+    "cli.api": ("API {url}", "API {url}"),
     "cli.failed": ("启动失败。{detail}", "Could not start. {detail}"),
 }
 MESSAGES = {language: {key: pair[index] for key, pair in PAIRS.items()} for index, language in enumerate(LANGUAGES)}

@@ -42,6 +42,7 @@ const STRINGS = {
     // Common and dialog
     'common.copy': '复制',
     'common.copied': '已复制',
+    'common.copyFailed': '无法复制',
     'common.copyId': '复制 ID',
     'common.none': '无',
     'common.noOptions': '暂无可选项',
@@ -163,7 +164,7 @@ const STRINGS = {
     'samples.recording': '正在录制…',
     'samples.recorded': '录制完成',
     'samples.recordRequired': '请先录制一段音频。',
-    'samples.micUnavailable': '请用本机管理地址打开页面，并允许麦克风访问。',
+    'samples.micUnavailable': '浏览器不允许在这个地址录音，请改用上传样本。',
     'samples.recordTooShort': '请录制至少 0.25 秒。',
     'samples.wavFile': 'WAV 文件',
     'samples.wavHint': '16 位 PCM WAV，8 至 96 kHz，0.25 至 120 秒',
@@ -278,6 +279,7 @@ const STRINGS = {
     // Common and dialog
     'common.copy': 'Copy',
     'common.copied': 'Copied',
+    'common.copyFailed': 'Could not copy',
     'common.copyId': 'Copy ID',
     'common.none': 'None',
     'common.noOptions': 'No options available',
@@ -399,7 +401,7 @@ const STRINGS = {
     'samples.recording': 'Recording…',
     'samples.recorded': 'Recording complete',
     'samples.recordRequired': 'Please record audio first.',
-    'samples.micUnavailable': 'Open this page from the local admin address and allow microphone access.',
+    'samples.micUnavailable': 'The browser does not allow recording at this address. Upload a sample instead.',
     'samples.recordTooShort': 'Please record at least 0.25 seconds.',
     'samples.wavFile': 'WAV file',
     'samples.wavHint': '16-bit PCM WAV, 8 to 96 kHz, 0.25 to 120 s',

@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 from pathlib import Path
@@ -93,6 +94,8 @@ def server(tmp_path):
                         headers={"Accept-Language": "zh"})
     # The admin page is opened through the printed link, which trades the token for a cookie.
     client.get("/?token=" + runner.settings.admin_token())
+    # The client API, on its own port.
+    client.public = TestClient(create_app(runner), base_url="http://127.0.0.1:17801", headers={"Accept-Language": "zh"})
     try:
         yield client, runner, inference
     finally:
@@ -196,7 +199,7 @@ def test_voice_generation_and_sample_flow(server, tmp_path):
              "params": {"language": "Chinese", "sample_id": sample["id"], "speaker_only": False}}
     small = ok(client.post("/admin/api/voices", json=clone))
     large = ok(client.post("/admin/api/voices", json=clone | {"name": "克隆大", "model_id": LARGE_Q8}))
-    listed = ok(client.get("/v1/audio/voices"))["data"]
+    listed = ok(client.public.get("/v1/audio/voices"))["data"]
     assert {voice["id"] for voice in listed} == {design["id"], small["id"], large["id"]}
     assert next(v for v in listed if v["id"] == small["id"])["language_name"] == "汉语"
     preview = {model["id"]: model["sample_texts"] for model in ok(client.get("/admin/api/state"))["models"]}
@@ -205,18 +208,18 @@ def test_voice_generation_and_sample_flow(server, tmp_path):
     assert set(preview["kokoro-v1.0-pth-fp32"]) == {"z", "a", "b"}
 
     speech = {"model": "tts-1", "input": "窗外的风轻了。", "voice": {"id": large["id"]}, "response_format": "wav"}
-    result = client.post("/v1/audio/speech", json=speech | {"speed": 2})
+    result = client.public.post("/v1/audio/speech", json=speech | {"speed": 2})
     assert result.headers["content-type"] == "audio/wav"
     with wave.open(io.BytesIO(result.content)) as audio:
         assert audio.getframerate() == RATE and audio.getnframes() == RATE // 2
     runtime, request = inference.requests[-1]
     assert runtime["model_id"] == LARGE_Q8 and runtime["device"] == "cuda:0"
     assert request["sample"]["transcript"] == first["text"] and "sample_id" not in request["params"]
-    assert client.post("/v1/audio/speech", json=speech | {"response_format": "mp3"}).headers["content-type"] == "audio/mpeg"
-    assert client.post("/v1/audio/speech", json=speech | {"model": BASE_Q8}).json()["error"]["code"] == "model_mismatch"
-    override = client.post("/v1/audio/speech", json=speech | {"model": LARGE_Q8, "instructions": "快一点"})
+    assert client.public.post("/v1/audio/speech", json=speech | {"response_format": "mp3"}).headers["content-type"] == "audio/mpeg"
+    assert client.public.post("/v1/audio/speech", json=speech | {"model": BASE_Q8}).json()["error"]["code"] == "model_mismatch"
+    override = client.public.post("/v1/audio/speech", json=speech | {"model": LARGE_Q8, "instructions": "快一点"})
     assert override.json()["error"]["code"] == "unsupported_parameter"
-    assert {item["id"] for item in ok(client.get("/v1/models"))["data"]} == {BASE_Q8, LARGE_Q8, PRESET_Q8, DESIGN_Q8, "tts-1"}
+    assert {item["id"] for item in ok(client.public.get("/v1/models"))["data"]} == {BASE_Q8, LARGE_Q8, PRESET_Q8, DESIGN_Q8, "tts-1"}
 
     assert client.delete(f"/admin/api/samples/{sample['id']}").status_code == 409
     blank = client.put(f"/admin/api/samples/{sample['id']}", json={"name": "设计结果", "transcript": "", "note": ""})
@@ -233,7 +236,7 @@ def test_unavailable_voices_are_hidden_from_clients(server, tmp_path):
     voice = ok(client.post("/admin/api/voices", json={
         "name": "内置", "model_id": PRESET_Q8, "runtime": CUDA, "params": {"language": "English", "speaker": "ryan"},
     }))
-    assert [item["id"] for item in ok(client.get("/v1/audio/voices"))["data"]] == [voice["id"]]
+    assert [item["id"] for item in ok(client.public.get("/v1/audio/voices"))["data"]] == [voice["id"]]
     ready = runner.backends["qwentts"]
     runner.backends["qwentts"] = ready | {"unavailable_languages": {"English": "en-core-web-sm"},
                                           "libraries": [{"id": "en-core-web-sm", "label": "spaCy 英语模型"}]}
@@ -241,11 +244,11 @@ def test_unavailable_voices_are_hidden_from_clients(server, tmp_path):
     runner.backends["qwentts"] = ready | {"devices": []}
     state = ok(client.get("/admin/api/state"))
     assert state["voices"][0]["problem"] == "qwentts.cpp 无法使用 cuda:0"
-    assert ok(client.get("/v1/audio/voices"))["data"] == []
+    assert ok(client.public.get("/v1/audio/voices"))["data"] == []
     for spec in MODELS[PRESET_Q8].files:
         (tmp_path / "weights" / spec.path).unlink()
     assert ok(client.get("/admin/api/state"))["voices"][0]["problem"] == "模型文件失效"
-    assert client.post("/v1/audio/speech", json={"model": "tts-1", "input": "你好", "voice": voice["id"]}).status_code == 409
+    assert client.public.post("/v1/audio/speech", json={"model": "tts-1", "input": "你好", "voice": voice["id"]}).status_code == 409
 
 
 def test_environment_is_reported_layer_by_layer(server):
@@ -326,9 +329,10 @@ def test_logs_stay_bounded_and_only_failed_downloads_keep_one(server, tmp_path):
     assert client.delete("/admin/api/logs/runner.sqlite3").status_code == 404
 
 
-def test_public_listener_excludes_admin(server):
-    _, runner, _ = server
-    with TestClient(create_app(runner)) as public:
+def test_each_port_serves_only_its_own_side(server):
+    client, runner, _ = server
+    assert client.get("/v1/models").status_code == 404 and client.get("/health").status_code == 200
+    with TestClient(create_app(runner), base_url="http://127.0.0.1:17801") as public:
         assert public.get("/health").json() == {"status": "ok"}
         assert public.get("/admin/api/state").status_code == 404
         assert public.get("/").status_code == 404
@@ -345,7 +349,9 @@ def test_admin_needs_the_token_and_clients_do_not(server):
     _, runner, _ = server
     token = runner.settings.admin_token()
     stranger = TestClient(create_app(runner, admin=True), base_url="http://127.0.0.1:17800")
-    assert stranger.get("/health").status_code == 200 and stranger.get("/v1/models").status_code == 200
+    assert stranger.get("/health").status_code == 200 and stranger.get("/v1/models").status_code == 404
+    client_app = TestClient(create_app(runner), base_url="http://127.0.0.1:17801")
+    assert client_app.get("/v1/models").status_code == 200
     assert stranger.get("/admin/api/state").json()["error"]["code"] == "unauthorized"
     assert stranger.get("/js/main.js").status_code == 401
     # Without the token the browser gets a page that says how to get in, styled like the admin page.
@@ -380,7 +386,7 @@ def test_messages_follow_the_request_language_and_data_does_not(server, tmp_path
     assert [p["label"] for p in model["zh"]["params"]] == ["语言", "内置音色"]
     assert [p["label"] for p in model["en"]["params"]] == ["Language", "Built-in speaker"]
     assert model["en"]["params"][0]["options"][0] == {"value": "Chinese", "label": "Chinese"}
-    refused = client.post("/v1/audio/speech", headers=english, json={"model": "tts-1", "input": "Hi", "voice": voice["id"]})
+    refused = client.public.post("/v1/audio/speech", headers=english, json={"model": "tts-1", "input": "Hi", "voice": voice["id"]})
     assert refused.status_code == 409 and refused.json()["error"]["message"] == (
         "This voice is unavailable: qwentts.cpp cannot use cuda:0")
     wrong = client.post("/admin/api/voices", headers=english, json={"name": "x", "model_id": "nothing", "runtime": CUDA,
@@ -765,4 +771,56 @@ def test_a_library_of_the_wrong_version_makes_the_backend_unavailable(monkeypatc
     assert messages.render(messages.load(report["backend"]["message"]), "zh") == "transformers 5.24.1 版本不兼容"
     versions["transformers"] = "5.15.1"
     assert probes.check(BACKENDS["faster-qwen3-tts"])["backend"]["state"] == "ready"
+
+
+def test_the_network_address_reaches_both_sides(tmp_path):
+    runner = Runner(Settings.read(tmp_path / "data", lan_host="192.168.1.25"), StubAudio(), probe, hardware)
+    try:
+        token = runner.settings.admin_token()
+        admin = TestClient(create_app(runner, admin=True), base_url="http://192.168.1.25:17800",
+                           headers={"Accept-Language": "zh"})
+        # The page without the token names the address the browser used.
+        gate = admin.get("/")
+        assert gate.status_code == 401 and "http://192.168.1.25:17800/?token=…" in gate.text
+        assert admin.get("/?token=" + token).status_code == 200
+        assert admin.get("/admin/api/state", headers={"Origin": "http://192.168.1.25:17800"}).status_code == 200
+        # Another service on the same host is another origin.
+        assert admin.get("/admin/api/state", headers={"Origin": "http://192.168.1.25:8080"}).status_code == 403
+        assert admin.get("/admin/api/state", headers={"Host": "other.example"}).status_code == 400
+        state = ok(admin.get("/admin/api/state"))["service"]
+        assert (state["url"], state["lan_url"]) == ("http://127.0.0.1:17801", "http://192.168.1.25:17801")
+
+        over_network = TestClient(create_app(runner), base_url="http://192.168.1.25:17801")
+        assert over_network.get("/v1/models", headers={"Host": "nas.local:17801"}).status_code == 200
+        loopback = TestClient(create_app(runner), base_url="http://127.0.0.1:17801")
+        assert loopback.get("/v1/models").status_code == 200
+        assert loopback.get("/v1/models", headers={"Host": "other.example"}).status_code == 400
+    finally:
+        runner.close()
+
+
+def test_serve_listens_on_each_address_and_port(tmp_path, monkeypatch, capsys):
+    served = {}
+
+    class Server:
+        def __init__(self, config):
+            self.app, self.started, self.should_exit = config, True, False
+
+        def run(self, sockets):
+            served[self.app] = sockets
+
+    monkeypatch.setattr(cli, "bind", lambda host, port: contextlib.nullcontext((host, port)))
+    monkeypatch.setattr(cli, "Runner", lambda settings: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(cli, "create_app", lambda runner, admin=False: "admin" if admin else "api")
+    monkeypatch.setattr(cli, "uvicorn", types.SimpleNamespace(Server=Server, Config=lambda app, port: app))
+    settings = Settings.read(tmp_path / "data", lan_host="192.168.1.25")
+    cli.serve(settings, False)
+    assert served == {"admin": [("127.0.0.1", 17800), ("192.168.1.25", 17800)],
+                      "api": [("127.0.0.1", 17801), ("192.168.1.25", 17801)]}
+    printed = capsys.readouterr().out
+    for address in ("http://127.0.0.1:17800/?token=", "http://192.168.1.25:17800/?token=", "http://192.168.1.25:17801"):
+        assert address in printed
+    # The two ports differ even without a network address.
+    with pytest.raises(ValueError):
+        Settings.read(tmp_path / "data", port=17801)
 

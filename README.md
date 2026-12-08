@@ -47,7 +47,7 @@ tts-faster-runner serve --open
 
 PyTorch 有 CPU 版和 CUDA 版，一个 Python 环境里只能装其中一种。CPU 版体积小，只能用 CPU；CUDA 版体积大得多，CPU 和 NVIDIA 显卡都能用，在 CPU 上的速度与 CPU 版相同。有 NVIDIA 显卡时两种都能用，「运行环境」页并列给出两条安装命令，CUDA 版按显卡驱动支持的 CUDA 版本选择对应的构建。`pip install kokoro` 在没有装 PyTorch 时会装上 CPU 版，要让 Kokoro 用显卡，先装 CUDA 版 PyTorch；已经装了 CPU 版时，页面给出换装命令。PyTorch 的构建缺少某张显卡的架构时，这张显卡不出现在可选设备中，页面同样给出换装命令。
 
-服务启动时会打印管理地址，形如 `http://127.0.0.1:17800/?token=…`。管理界面需要这个令牌，用打印的地址或 `--open` 打开一次，浏览器就会记住，之后直接打开 `http://127.0.0.1:17800` 即可。令牌保存在数据目录的 `admin-token` 文件里，重启后不变；删除这个文件，下次启动时会换成新的令牌，之前的浏览器需要重新用打印的地址打开。侧栏底部可以切换主题（跟随系统、浅色、深色）和界面语言（中文、英文）。[`realtimetts-qwen-native`](https://pypi.org/project/realtimetts-qwen-native/) · [PyTorch 安装说明](https://pytorch.org/get-started/locally/)
+服务用两个端口：管理页面和管理接口在 17800，OpenAI 兼容的客户端 API 在 17801。启动时会打印管理地址，形如 `http://127.0.0.1:17800/?token=…`。管理界面需要这个令牌，用打印的地址或 `--open` 打开一次，浏览器就会记住，之后直接打开 `http://127.0.0.1:17800` 即可。令牌保存在数据目录的 `admin-token` 文件里，重启后不变；删除这个文件，下次启动时会换成新的令牌，之前的浏览器需要重新用打印的地址打开。侧栏底部可以切换主题（跟随系统、浅色、深色）和界面语言（中文、英文）。[`realtimetts-qwen-native`](https://pypi.org/project/realtimetts-qwen-native/) · [PyTorch 安装说明](https://pytorch.org/get-started/locally/)
 
 ## 制作语音
 
@@ -80,13 +80,19 @@ Qwen3-TTS 的语言是汉语、英语、日语、韩语、德语、法语、俄�
 
 指定已有文件时，程序读取文件自带的信息确认它属于哪个模型，而不比对字节，所以在本地从原始权重转换出的同一份 GGUF 也能使用。GGUF 看文件头里的架构、尺寸、类型和量化；Safetensors BF16 看 `config.json` 里的类型和尺寸以及权重的数据类型，指定的目录要保持官方仓库的布局（含 `speech_tokenizer` 子目录），Hugging Face 缓存里的快照目录可以直接用；Kokoro 权重看官方文件的哈希。指定的文件被移走后，模型显示「文件失效」，用到它的语音暂时不可用。设计取舍见[设计文档](docs/DESIGN.md)。[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) · [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) · [Misaki](https://github.com/hexgrad/misaki)
 
-## 接入客户端
+## 局域网访问
 
-同机客户端使用 `http://127.0.0.1:17800/v1`。手机上的 TTS Server 使用电脑的局域网 IPv4 地址。启动时填写本机实际地址，命令行会打印可用的 API 地址。
+默认只在本机监听。用 `--lan-host` 指定这台电脑的局域网 IPv4 地址后，管理页面和客户端 API 在本机之外也监听这个地址，适合把服务放在 NAS 或其他个人服务器上，从别的设备使用和管理。命令行会打印本机和局域网各自的管理地址与 API 地址。
 
 ```powershell
-tts-faster-runner serve --lan-host 192.168.1.25 --lan-port 17801
+tts-faster-runner serve --lan-host 192.168.1.25
 ```
+
+两个端口可以用 `--port`（管理页面）和 `--api-port`（客户端 API）改。从别的设备打开管理页面，用打印的局域网管理地址，令牌同样只需带一次。管理页面按 IP 地址访问，用主机名访问会被拒绝；客户端 API 在局域网上可以用主机名。局域网上走的是不加密的 HTTP，令牌和操作内容可能被同一网络里的其他设备截获，只在可信的网络里开启。浏览器只允许本机地址或 HTTPS 页面使用麦克风，所以从别的设备上不能录制样本，可以上传。
+
+## 接入客户端
+
+同机客户端使用 `http://127.0.0.1:17801/v1`。手机上的 TTS Server 使用 `--lan-host` 打印的局域网 API 地址。
 
 公开接口支持 `GET /v1/models` 和 `POST /v1/audio/speech`。插件可以通过扩展接口 `GET /v1/audio/voices` 读取可用的语音，每项包含 `id`、`name`、`model`、`language` 和语言名 `language_name`。语言名和错误信息按请求的 `Accept-Language` 用中文或英文返回，未指定时使用电脑的系统语言。列表中的语音都可以调用；语音暂时不可用时，调用返回 409 和原因。对于只允许填写通用模型名的客户端，填写 `tts-1`，服务按语音 ID 选择模型。下例可在 PowerShell 中运行。
 
@@ -97,12 +103,12 @@ $request = @{
     voice = "<语音 ID>"
     response_format = "wav"
 } | ConvertTo-Json
-Invoke-WebRequest -Method Post -Uri http://127.0.0.1:17800/v1/audio/speech `
+Invoke-WebRequest -Method Post -Uri http://127.0.0.1:17801/v1/audio/speech `
     -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($request)) `
     -OutFile speech.wav
 ```
 
-标准接口的兼容范围包括 `model`、`input`、`voice`、`speed`、`response_format` 和 `instructions`。默认 MP3，也支持 WAV 和 PCM。WAV 和 PCM 输出均为单声道、24 kHz、16 位，裸 PCM 使用小端序。请求返回完整音频。`instructions` 只在请求写明模型 ID、且这个模型接受声音描述时生效。OpenAI 客户端需要在构造函数中填 API Key 时可填写任意占位值。客户端 API 不需要鉴权，局域网中能访问这个端口的设备都可以调用，只在可信的网络里开启。局域网端口只提供插件 API 和健康检查，管理界面留在本机。[`Create speech` 接口](https://platform.openai.com/docs/api-reference/audio/createSpeech)
+标准接口的兼容范围包括 `model`、`input`、`voice`、`speed`、`response_format` 和 `instructions`。默认 MP3，也支持 WAV 和 PCM。WAV 和 PCM 输出均为单声道、24 kHz、16 位，裸 PCM 使用小端序。请求返回完整音频。`instructions` 只在请求写明模型 ID、且这个模型接受声音描述时生效。OpenAI 客户端需要在构造函数中填 API Key 时可填写任意占位值。客户端 API 不需要鉴权，局域网中能访问这个端口的设备都可以调用。17801 只提供客户端 API 和健康检查，管理页面和管理接口只在 17800。[`Create speech` 接口](https://platform.openai.com/docs/api-reference/audio/createSpeech)
 
 ## 数据位置
 
@@ -119,6 +125,8 @@ models_dir = 'D:\TTS\Models'
 
 [server]
 port = 17800
+api_port = 17801
+lan_host = '192.168.1.25'
 
 [runtime_python]
 qwentts = 'D:\TTS\QwenRuntime\Scripts\python.exe'

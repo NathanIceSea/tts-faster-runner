@@ -73,6 +73,23 @@ export const pairs = items => items.length ?
 export const quote = content => html`<p class="quote">${content}</p>`;
 export const command = text => html`<div class="command"><code>${text}</code>${copyButton(text)}</div>`;
 
+// The clipboard API exists only on secure pages (HTTPS or this computer). A page opened over the network copies
+// through a hidden text box instead, placed inside an open dialog because the dialog keeps the focus.
+export async function copyText(text) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  const focused = document.activeElement;
+  const box = document.createElement('textarea');
+  box.value = text;
+  box.readOnly = true;
+  box.style.cssText = 'position: fixed; opacity: 0';
+  (document.querySelector('dialog[open]') ?? document.body).append(box);
+  box.select();
+  const copied = document.execCommand('copy');
+  box.remove();
+  focused?.focus();
+  if (!copied) throw new Error(t('common.copyFailed'));
+}
+
 // Install commands, folded under one "安装命令" toggle that stays open across redraws. An option may name what
 // it installs.
 const openInstalls = new Set();

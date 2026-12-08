@@ -3,7 +3,7 @@
 import {language, setLanguage, t} from './i18n.js';
 import {html, onRefresh, refresh, state} from './lib.js';
 import {read, write} from './store.js';
-import {clearNotice, closeDialog, dialogOpen, emptyCard, icon, notice, pageHead, syncDialogLabels} from './ui.js';
+import {clearNotice, closeDialog, copyText, dialogOpen, emptyCard, icon, notice, pageHead, syncDialogLabels} from './ui.js';
 import voices from './pages/voices.js';
 import studio from './pages/studio.js';
 import samples from './pages/samples.js';
@@ -14,7 +14,7 @@ import status from './pages/status.js';
 const PAGES = {voices, studio, samples, models, runtime, status};
 const ACTIONS = Object.assign({
   copy: async value => {
-    await navigator.clipboard.writeText(value);
+    await copyText(value);
     notice(t('common.copied'));
   },
 }, ...Object.values(PAGES).map(page => page.actions ?? {}));

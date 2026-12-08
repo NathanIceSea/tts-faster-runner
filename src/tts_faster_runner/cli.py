@@ -39,31 +39,26 @@ def serve(settings, open_browser):
     with contextlib.ExitStack() as listeners:
         # Take the ports before anything touches the data directory: a second start of the same service fails
         # here, before its startup cleanup could remove the running service's unsaved generations.
-        local_socket = listeners.enter_context(bind("127.0.0.1", settings.port))
-        lan_socket = listeners.enter_context(bind(settings.lan_host, settings.lan_port)) if settings.lan_host else None
+        admin_sockets = [listeners.enter_context(bind(host, settings.port)) for host in settings.hosts]
+        api_sockets = [listeners.enter_context(bind(host, settings.api_port)) for host in settings.hosts]
         runner = Runner(settings)
         try:
-            local = uvicorn.Server(uvicorn.Config(create_app(runner, admin=True),
-                                                  host="127.0.0.1", port=settings.port))
-            lan, thread = None, None
-            if lan_socket:
-                lan = uvicorn.Server(uvicorn.Config(create_app(runner),
-                                                    host=settings.lan_host, port=settings.lan_port))
-                thread = threading.Thread(target=lan.run, kwargs={"sockets": [lan_socket]}, name="lan-api")
-            url = admin_url(settings)
-            print(say(Text("cli.admin", url=url)), flush=True)
+            admin = uvicorn.Server(uvicorn.Config(create_app(runner, admin=True), port=settings.port))
+            api = uvicorn.Server(uvicorn.Config(create_app(runner), port=settings.api_port))
+            thread = threading.Thread(target=api.run, kwargs={"sockets": api_sockets}, name="api")
+            for host in settings.hosts:
+                print(say(Text("cli.admin", url=admin_url(settings, host))), flush=True)
+            for host in settings.hosts:
+                print(say(Text("cli.api", url=f"http://{host}:{settings.api_port}")), flush=True)
             print(say(Text("cli.data", path=str(settings.root))), flush=True)
-            if thread:
-                thread.start()
-                print(say(Text("cli.lan", url=f"http://{settings.lan_host}:{settings.lan_port}")), flush=True)
+            thread.start()
             if open_browser:
-                threading.Thread(target=_open_when_started, args=(local, url), daemon=True).start()
+                threading.Thread(target=_open_when_started, args=(admin, admin_url(settings)), daemon=True).start()
             try:
-                local.run(sockets=[local_socket])
+                admin.run(sockets=admin_sockets)
             finally:
-                if thread:
-                    lan.should_exit = True
-                    thread.join()
+                api.should_exit = True
+                thread.join()
         finally:
             runner.close()
 
@@ -74,12 +69,12 @@ def main():
     command = commands.add_parser("serve", help=say(Text("cli.serve")))
     command.add_argument("--data-dir", help=say(Text("cli.dataDir")))
     command.add_argument("--port", type=int, help=say(Text("cli.port")))
+    command.add_argument("--api-port", type=int, help=say(Text("cli.apiPort")))
     command.add_argument("--lan-host", help=say(Text("cli.lanHost")))
-    command.add_argument("--lan-port", type=int, help=say(Text("cli.lanPort")))
     command.add_argument("--open", action="store_true", help=say(Text("cli.open")))
     args = parser.parse_args()
     try:
-        settings = Settings.read(args.data_dir, port=args.port, lan_host=args.lan_host, lan_port=args.lan_port)
+        settings = Settings.read(args.data_dir, port=args.port, api_port=args.api_port, lan_host=args.lan_host)
         serve(settings, args.open)
     except (OSError, TypeError, ValueError) as exc:
         parser.exit(1, say(Text("cli.failed", detail=describe(exc))) + "\n")

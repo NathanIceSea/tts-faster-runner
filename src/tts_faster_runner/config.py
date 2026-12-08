@@ -14,9 +14,11 @@ from .messages import Text
 class Settings:
     root: Path
     models_dir: Path
+    # The admin page and the client API each have their own port. Both listen on this computer's loopback address,
+    # and also on lan_host when one is given.
     port: int = 17800
+    api_port: int = 17801
     lan_host: str | None = None
-    lan_port: int = 17801
     runtime_python: dict[str, str] = field(default_factory=dict)
 
     @classmethod
@@ -30,16 +32,21 @@ class Settings:
         server = raw.get("server", {}) | {k: v for k, v in overrides.items() if v is not None}
         models = root / Path(raw.get("models_dir", "models")).expanduser()
         settings = cls(root=root, models_dir=models.resolve(), runtime_python=raw.get("runtime_python", {}), **server)
-        for port in (settings.port, settings.lan_port):
+        for port in (settings.port, settings.api_port):
             if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError(Text("config.port"))
         if settings.lan_host:
             address = IPv4Address(settings.lan_host)
             if address.is_unspecified or address.is_loopback or address.is_multicast:
                 raise ValueError(Text("config.lanHost"))
-        if settings.lan_host and settings.port == settings.lan_port:
+        if settings.port == settings.api_port:
             raise ValueError(Text("config.samePorts"))
         return settings
+
+    @property
+    def hosts(self):
+        """The addresses both services listen on."""
+        return ("127.0.0.1", self.lan_host) if self.lan_host else ("127.0.0.1",)
 
     @property
     def samples_dir(self):

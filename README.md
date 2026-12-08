@@ -43,7 +43,7 @@ python -m spacy download en_core_web_sm
 tts-faster-runner serve --open
 ```
 
-没有图灵或更新显卡的电脑只安装 `".[kokoro]"`。只使用 Qwen3-TTS 时去掉 `kokoro`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。Kokoro v1.1-zh 的普通话里夹带英文时，装有 `en_core_web_sm` 读得最准，没有时改用 espeak 读出英文。从 GitHub Releases 下载 wheel，或把自己构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.0-py3-none-any.whl[qwen-cuda,kokoro]"`（用 PyTorch 路径时换成 `qwen-torch`，并先装 CUDA 版 PyTorch）。也可以通过 `python -m tts_faster_runner serve` 启动。
+没有图灵或更新显卡的电脑只安装 `".[kokoro]"`。只使用 Qwen3-TTS 时去掉 `kokoro`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。Kokoro v1.1-zh 的普通话里夹带英文时，装有 `en_core_web_sm` 读得最准，没有时改用 espeak 读出英文。从 GitHub Releases 下载 wheel，或把自己构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.1-py3-none-any.whl[qwen-cuda,kokoro]"`（用 PyTorch 路径时换成 `qwen-torch`，并先装 CUDA 版 PyTorch）。也可以通过 `python -m tts_faster_runner serve` 启动。
 
 程序只检测运行环境，不负责安装。检测从设备开始：电脑上的显卡决定能运行哪些推理后端，「运行环境」页只列出这台电脑能运行的推理后端和它们的依赖，分推理后端、运行框架、依赖库和设备显示检测结果，缺少的组件下有可以展开的「安装命令」，给出可以复制的命令，Windows 上是 PowerShell 写法，Linux 上是 shell 写法。没有图灵显卡的电脑不列出 qwentts.cpp，没有图灵或更新显卡的电脑不列出 faster-qwen3-tts。qwentts.cpp 需要支持 CUDA 12 的 NVIDIA 驱动。缺少某个语言需要的依赖库时，只有这个语言不可选，例如没有 spaCy 英语模型时，Kokoro 的美式英语和英式英语不可选。
 

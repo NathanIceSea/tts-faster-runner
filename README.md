@@ -16,7 +16,7 @@ python -m spacy download en_core_web_sm
 tts-faster-runner serve --open
 ```
 
-只使用 Qwen3-TTS 时，安装 `".[qwen-cuda]"`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。Kokoro v1.1-zh 的普通话里夹带英文时，装有 `en_core_web_sm` 读得最准，没有时改用 espeak 读出英文。将已构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.0-py3-none-any.whl[qwen-cuda,kokoro]"`。也可以通过 `python -m tts_faster_runner serve` 启动。
+只使用 Qwen3-TTS 时，安装 `".[qwen-cuda]"`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。Kokoro v1.1-zh 的普通话里夹带英文时，装有 `en_core_web_sm` 读得最准，没有时改用 espeak 读出英文。从 GitHub Releases 下载 wheel，或把自己构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.0-py3-none-any.whl[qwen-cuda,kokoro]"`。也可以通过 `python -m tts_faster_runner serve` 启动。
 
 程序只检测运行环境，不负责安装。「运行环境」页分推理后端、运行框架、依赖库和设备显示检测结果，缺少的组件旁给出可以复制的 PowerShell 命令。Qwen3-TTS 需要支持 CUDA 12 的 NVIDIA 驱动。Kokoro 默认在 CPU 运行，要在显卡上运行，先按 PyTorch 的安装说明为对应的 Python 安装 CUDA 版 PyTorch。缺少某个语言需要的依赖库时，只有这个语言不可选，例如没有 spaCy 英语模型时，Kokoro 的美式英语和英式英语不可选。qwentts.cpp 只能使用 CUDA 显卡，安装的不是 CUDA 版时，它不提供任何设备。
 
@@ -51,7 +51,7 @@ tts-faster-runner serve --open
 
 Qwen3-TTS 的语言是汉语、英语、日语、韩语、德语、法语、俄语、葡萄牙语、西班牙语和意大利语。同一量化的 Qwen3-TTS 模型共用一份 12Hz tokenizer，下载时已有就复用，删除某个模型时保留其他模型仍要用的文件。Kokoro 的可用音色取决于权重包里实际带有的音色文件。下载使用模型清单中固定的仓库修订版本。
 
-指定已有文件时，程序读取文件自带的信息确认它属于哪个模型，而不比对字节，所以在本地从原始权重转换出的同一份 GGUF 也能使用。GGUF 看文件头里的架构、尺寸、类型和量化；Kokoro 权重看官方文件的哈希。指定的文件被移走后，模型显示「文件失效」，用到它的语音暂时不可用。设计取舍见[设计文档](DESIGN.md)。[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) · [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) · [Misaki](https://github.com/hexgrad/misaki)
+指定已有文件时，程序读取文件自带的信息确认它属于哪个模型，而不比对字节，所以在本地从原始权重转换出的同一份 GGUF 也能使用。GGUF 看文件头里的架构、尺寸、类型和量化；Kokoro 权重看官方文件的哈希。指定的文件被移走后，模型显示「文件失效」，用到它的语音暂时不可用。设计取舍见[设计文档](docs/DESIGN.md)。[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) · [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) · [Misaki](https://github.com/hexgrad/misaki)
 
 ## 接入客户端
 
@@ -102,7 +102,7 @@ kokoro = 'D:\TTS\KokoroRuntime\Scripts\python.exe'
 
 ## 开发
 
-CI 在每次推送到 main 和每个拉取请求时于 GitHub Actions 上运行，在 Windows 上分别用 Python 3.12 和 3.13 跑测试、检查管理界面脚本的语法、构建 sdist 和 wheel，并核对管理界面的每个文件都打进了 wheel。测试用替身代替模型和推理，不需要模型、显卡或推理后端；检查脚本语法需要 Node.js。提交前可以在本机运行同样的检查：
+CI 在每次推送到 main、每个拉取请求和每个版本标签时于 GitHub Actions 上运行，在 Windows 上分别用 Python 3.12 和 3.13 跑测试、检查管理界面脚本的语法、构建 sdist 和 wheel，并核对管理界面的每个文件都打进了 wheel。构建出的包作为附件 `dist` 留在这次运行的记录里，可以下载试用。测试用替身代替模型和推理，不需要模型、显卡或推理后端；检查脚本语法需要 Node.js。提交前可以在本机运行同样的检查：
 
 ```powershell
 python -m pip install -e ".[test]" build
@@ -112,3 +112,15 @@ python -m build
 ```
 
 `python -m build` 把 sdist 和 wheel 写到 `dist/`。`src/tts_faster_runner/web/` 下的 `.html`、`.css`、`.js` 都随 wheel 发布，新增文件不需要改打包配置。仓库统一使用 LF 换行，`.gitattributes` 在提交时把 Windows 上写出的 CRLF 换回 LF。
+
+发布由版本标签触发。先把 `pyproject.toml` 里的 `version` 改成新版本号并提交，再推送同名的标签，例如版本 0.2.0 对应 `v0.2.0`：
+
+```powershell
+git tag v0.2.0
+```
+
+```powershell
+git push origin v0.2.0
+```
+
+CI 的检查通过后，这次构建的 wheel 和 sdist 发布为同名的 GitHub Release，发布说明由提交记录生成。标签与 `pyproject.toml` 里的版本不一致时不发布。

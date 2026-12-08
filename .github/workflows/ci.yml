@@ -1,10 +1,12 @@
-# Checks every push to main and every pull request: the tests, the admin page scripts and the built package.
-# The tests replace models and inference with stand-ins, so no model, GPU or inference backend is installed here.
+# Checks every push to main, every pull request and every version tag: the tests, the admin page scripts and the
+# built package. The tests replace models and inference with stand-ins, so no model, GPU or inference backend is
+# installed here. Each run keeps the packages it built; a version tag (v0.2.0) also publishes them as a GitHub release.
 name: CI
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -56,3 +58,39 @@ jobs:
               raise SystemExit("Missing from the wheel: " + ", ".join(missing))
           print(f"The wheel carries all {len(files)} admin page files.")
           EOF
+
+      # The wheel is pure Python, so one copy serves every Python version.
+      - name: Keep the packages
+        if: matrix.python == '3.12'
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    # Publishes exactly the packages the checks above built and passed, and only for a version tag.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      # A tag that differs from the version in pyproject.toml would publish packages under the wrong name.
+      - name: Check the tag matches the package version
+        run: |
+          version=$(basename dist/*.whl | cut -d- -f2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the package version $version in pyproject.toml"
+            exit 1
+          fi
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

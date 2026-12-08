@@ -15,6 +15,8 @@ GGUF_STRING, GGUF_ARRAY = 8, 9
 GGUF_FILE_TYPES = {0: "F32", 1: "F16", 7: "Q8_0", 15: "Q4_K_M", 32: "BF16"}
 # Metadata strings longer than this are not names or labels; the file is damaged.
 MAX_STRING = 1 << 20
+# A safetensors header lists the tensors; even large models stay far below this.
+MAX_HEADER = 100 << 20
 _cache = {}
 _cache_lock = threading.Lock()
 
@@ -83,6 +85,21 @@ def gguf_metadata(path):
     return _cached("gguf", Path(path), _gguf)
 
 
+def _safetensors(path):
+    """The data types the tensors of a safetensors file are stored in, read from its header."""
+    with path.open("rb") as stream:
+        length = stream.read(8)
+        size = struct.unpack("<Q", length)[0] if len(length) == 8 else 0
+        if not 0 < size <= MAX_HEADER:
+            raise ValueError("not a safetensors file")
+        header = json.loads(stream.read(size))
+    return sorted({str(entry["dtype"]) for name, entry in header.items() if name != "__metadata__"})
+
+
+def safetensors_dtypes(path):
+    return _cached("safetensors", Path(path), _safetensors)
+
+
 def sha256(path):
     def compute(target):
         digest = hashlib.sha256()
@@ -113,11 +130,24 @@ def check(spec, path):
         return None
     if not path.is_file() or not path.stat().st_size:
         return Text("verify.missingFile", path=spec.path)
-    if spec.role == "config":
+    if path.suffix.lower() == ".json":
         try:
-            json.loads(path.read_text(encoding="utf-8"))
+            content = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return Text("verify.unreadable", name=path.name)
+        for key, expected in spec.expect:
+            actual = content.get(key) if isinstance(content, dict) else None
+            if _norm(actual) != _norm(expected):
+                return _mismatch(path, key, actual, expected)
+        return None
+    if path.suffix.lower() == ".safetensors" and spec.expect:
+        try:
+            dtypes = safetensors_dtypes(path)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return Text("verify.unreadable", name=path.name)
+        for key, expected in spec.expect:
+            if dtypes != [expected]:
+                return _mismatch(path, key, ", ".join(dtypes) or None, expected)
         return None
     if path.suffix.lower() == ".gguf":
         try:
@@ -139,15 +169,17 @@ def check(spec, path):
 
 
 def _other_architecture(reason):
-    return reason.key == "verify.factMismatch" and reason.params["fact"] == Text("fact.general.architecture")
+    return reason.key == "verify.factMismatch" and reason.params["fact"] in (
+        Text("fact.general.architecture"), Text("fact.model_type"))
 
 
 def _candidates(spec, directory, preferred):
+    """Weights in one file (GGUF, .pth) may have been renamed; the other files are found by their names."""
     if spec.role == "voices":
         return [directory / "voices"]
-    if spec.role == "config":
-        return [directory / "config.json"]
     suffix = Path(spec.path).suffix
+    if suffix not in (".gguf", ".pth"):
+        return [directory / spec.path]
     found = sorted(directory.glob("*" + suffix), key=lambda item: (item.name != spec.path, item.name))
     if preferred is not None and preferred in found:
         found.remove(preferred)
@@ -191,7 +223,7 @@ def scan(root, models, depth=3):
             queue.extend((child, level + 1) for child in children)
     results, seen = [], set()
     for directory in directories:
-        if not any(directory.glob("*.gguf")) and not any(directory.glob("*.pth")):
+        if not (any(directory.glob("*.gguf")) or any(directory.glob("*.pth")) or (directory / "model.safetensors").is_file()):
             continue
         for model in models:
             if model.id in seen:

@@ -13,8 +13,8 @@ import uuid
 
 from . import probe as probes
 from .audio import MAX_SAMPLE_BYTES, RATE, encode, read_wav, sample_length_ok
-from .catalog import (BACKENDS, FRAMEWORKS, MODELS, TORCH_INDEX, supported, torch_cuda_build, usable_gpus,
-                      valid_device)
+from .catalog import (BACKENDS, FRAMEWORKS, MODELS, TORCH_INDEX, compute_capability, device_kinds, supported,
+                      torch_cuda_build, usable_gpus, valid_device)
 from .database import Database, RunnerError, now
 from .inference import NO_WINDOW, Inference, child_env
 from .messages import Joined, Text, describe, load, quoted
@@ -58,24 +58,25 @@ def powershell(python):
     return "& '" + python.replace("'", "''") + "' -m "
 
 
-def _capability(gpu):
-    return tuple(int(part) for part in (gpu.get("capability") or "0.0").split("."))
-
-
 def framework_advice(key, found, gpus, command):
     """Install commands for a backend's framework, and the cards it could reach but does not, with the reason
-    when no command can help. Only PyTorch is installed on its own: both of its builds are offered when the
-    machine has a card the CUDA build supports (Turing or newer), since both run here. The other frameworks come
-    with their backend."""
+    when no command can help. Only PyTorch is installed on its own: each of its builds that runs the backend here
+    is offered, the CPU build only to a backend that runs on the CPU, the CUDA build when the machine has a card
+    it supports (Turing or newer). The other frameworks come with their backend."""
     if BACKENDS[key].framework != "pytorch":
         return [], [], ""
     build = torch_cuda_build(next((gpu["cuda"] for gpu in gpus if gpu.get("cuda")), None))
-    cards = [gpu for gpu in gpus if _capability(gpu) >= (7, 5)]
+    cards = [gpu for gpu in usable_gpus(key, gpus) if compute_capability(gpu) >= (7, 5)]
     if not found.get("installed", True):
-        options = [{"label": Text("framework.pytorch.cpu"), "command": command + f"pip install torch --index-url {TORCH_INDEX}cpu"}]
+        options = []
+        if "cpu" in device_kinds(key):
+            options.append({"label": Text("framework.pytorch.cpu"),
+                            "command": command + f"pip install torch --index-url {TORCH_INDEX}cpu"})
         if cards and build:
             options.append({"label": Text("framework.pytorch.cuda"),
                             "command": command + f"pip install torch --index-url {TORCH_INDEX}{build}"})
+        if cards and not build:
+            return options, [{"id": gpu["id"], "name": gpu["name"]} for gpu in cards], Text("framework.pytorch.driverTooOld")
         return options, [], ""
     reached = {device["id"] for device in found.get("devices", [])}
     unusable = [{"id": gpu["id"], "name": gpu["name"]} for gpu in cards if gpu["id"] not in reached]
@@ -83,8 +84,10 @@ def framework_advice(key, found, gpus, command):
         return [], [], ""
     if not build:
         return [], unusable, Text("framework.pytorch.driverTooOld")
+    # Swap only torch: reinstalling it with its dependencies would take their versions from PyTorch's index too,
+    # downgrading unrelated packages.
     switch = {"label": Text("framework.pytorch.cuda"),
-              "command": command + f"pip install --force-reinstall torch --index-url {TORCH_INDEX}{build}"}
+              "command": command + "pip uninstall -y torch; " + command + f"pip install torch --index-url {TORCH_INDEX}{build}"}
     return [switch], unusable, ""
 
 
@@ -98,7 +101,9 @@ def environment_view(key, report, python, hardware):
     found = report.get("framework", {})
     gpus = hardware.get("gpus") or []
     usable = {gpu["id"] for gpu in usable_gpus(key, gpus)}
-    devices = [device for device in found.get("devices", []) if device["id"] == "cpu" or device["id"] in usable]
+    kinds = device_kinds(key)
+    devices = [device for device in found.get("devices", [])
+               if (device["id"] == "cpu" and "cpu" in kinds) or device["id"] in usable]
     install, unusable, unusable_reason = framework_advice(key, found, gpus, command)
     items = report.get("libraries") or [{} for _ in spec.libraries]
     libraries = [{"id": library.id, "label": library.label, "state": item.get("state", "missing"),
@@ -109,9 +114,13 @@ def environment_view(key, report, python, hardware):
     unavailable = {language: library["id"] for library in libraries if library["state"] != "ready"
                    for language in library["languages"]}
     framework_state = found.get("state", "unavailable")
+    state, message = backend.get("state", "unavailable"), load(backend.get("message", ""))
+    # Installed, but with no device it can run on, such as a card backend on the CPU build of PyTorch.
+    if state == "ready" and framework_state == "ready" and not devices:
+        state, message = "unavailable", Text("probe.noUsableCard", framework=framework.label)
     return {
-        "label": spec.label, "state": backend.get("state", "unavailable"), "version": backend.get("version", ""),
-        "message": load(backend.get("message", "")), "python": python,
+        "label": spec.label, "state": state, "version": backend.get("version", ""),
+        "message": message, "python": python,
         "install": "" if backend.get("installed") else command + spec.install,
         "framework": {"id": framework.id, "label": framework.label, "state": framework_state,
                       "version": found.get("version", ""), "build": found.get("build", ""),

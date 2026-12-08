@@ -76,6 +76,7 @@ const STRINGS = {
     'backendState.missing': '缺失',
     'libraryState.ready': '已安装',
     'libraryState.missing': '缺失',
+    'libraryState.incompatible': '版本不兼容',
 
     // Voice form and dialogs
     'voice.sampleRef': '参考音「{name}」',
@@ -310,6 +311,7 @@ const STRINGS = {
     'backendState.missing': 'Missing',
     'libraryState.ready': 'Installed',
     'libraryState.missing': 'Missing',
+    'libraryState.incompatible': 'Incompatible',
 
     // Voice form and dialogs
     'voice.sampleRef': 'Reference: {name}',

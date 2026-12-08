@@ -16,6 +16,16 @@ function languageName(backendId, value) {
 }
 
 const stateBadge = value => badge(backendState(value), tone(value));
+
+// Add another backend's view of the same framework: the devices and cards it names, and its install commands.
+function merge(framework, other) {
+  const union = (one, two, key) => [...new Map([...(one ?? []), ...(two ?? [])].map(item => [item[key], item])).values()];
+  framework.devices = union(framework.devices, other.devices, 'id').sort((one, two) => (two.id === 'cpu') - (one.id === 'cpu'));
+  framework.install = union(framework.install, other.install, 'command');
+  const reached = new Set(framework.devices.map(device => device.id));
+  framework.unusable = union(framework.unusable, other.unusable, 'id').filter(card => !reached.has(card.id));
+  framework.unusable_reason ||= other.unusable_reason;
+}
 const libraryBadge = value => badge(libraryState(value), tone(value));
 
 function render(root) {
@@ -42,8 +52,11 @@ function render(root) {
   const frameworks = new Map();
   const libraries = new Map();
   for (const [id, backend] of backends) {
+    // Backends in one Python share its framework; what each may use of it adds up.
     const frameworkKey = backend.framework.id + '|' + backend.python;
-    if (!frameworks.has(frameworkKey)) frameworks.set(frameworkKey, {...backend.framework, key: frameworkKey, backend, users: []});
+    const shared = frameworks.get(frameworkKey);
+    if (shared) merge(shared, backend.framework);
+    else frameworks.set(frameworkKey, {...backend.framework, key: frameworkKey, backend, users: []});
     frameworks.get(frameworkKey).users.push(backend.label);
     for (const library of backend.libraries) {
       const key = library.id + '|' + backend.python;
@@ -74,7 +87,7 @@ function render(root) {
     title: library.label,
     badges: libraryBadge(library.state),
     meta: [library.version, join(library.users, ', '), python(library.backend),
-      library.state !== 'ready' && t('runtime.missingModules', {modules: library.missing.join(sep)})],
+      library.state === 'missing' && t('runtime.missingModules', {modules: library.missing.join(sep)})],
     body: library.state !== 'ready' && installCommands('library:' + library.key, [{command: library.install}]),
   }));
 

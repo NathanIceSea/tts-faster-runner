@@ -2,7 +2,7 @@
 
 TTS Faster Runner 把本机的 Qwen3-TTS 和 Kokoro 模型做成可以在网页上调试、试听，并由插件按 ID 调用的语音。一条语音由模型、运行环境和声音参数组成，保存后立即可用。
 
-Qwen3-TTS 由推理后端 qwentts.cpp 运行 GGUF 权重，运行框架是随它安装的 GGML CUDA 版。程序使用的 qwentts.cpp 是为图灵架构（RTX 20 系列）构建、调优和测试的版本，只在图灵显卡上提供；更新的显卡上运行 Qwen3-TTS 的推理后端（PyTorch 加 CUDA Graph）还没有接入。Kokoro 由推理后端 kokoro 在 PyTorch 上运行官方权重，用 misaki 分词，可以在 CPU 或 NVIDIA 显卡上运行。程序只加载语音实际用到的模型。
+Qwen3-TTS 有两个推理后端。qwentts.cpp 运行 GGUF 权重，运行框架是随它安装的 GGML CUDA 版，用的是为图灵架构（RTX 20 系列）构建、调优和测试的版本，只在图灵显卡上提供，是这类显卡上更快的一条路径。faster-qwen3-tts 在 PyTorch 上用 CUDA Graph 运行官方 BF16 权重，在图灵及更新的显卡上提供，是 RTX 30 系列及以后唯一的路径。Kokoro 由推理后端 kokoro 在 PyTorch 上运行官方权重，用 misaki 分词，可以在 CPU 或 NVIDIA 显卡上运行。程序只加载语音实际用到的模型。
 
 ## 安装和运行
 
@@ -11,14 +11,39 @@ Qwen3-TTS 由推理后端 qwentts.cpp 运行 GGUF 权重，运行框架是随它
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+```
+
+装有图灵显卡（RTX 20 系列）时安装 qwentts.cpp（更快）：
+
+```powershell
 python -m pip install ".[qwen-cuda,kokoro]"
+```
+
+装有 RTX 30 系列或更新的显卡时，或在图灵显卡上也要用 PyTorch 路径时，先装 CUDA 版 PyTorch，再装 faster-qwen3-tts。下面的 `cu134` 适用于支持 CUDA 13.4 以上的驱动，其他驱动按「运行环境」页给出的命令：
+
+```powershell
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu134
+```
+
+```powershell
+python -m pip install ".[qwen-torch,kokoro]"
+```
+
+`qwen-torch` 把 transformers 固定在 5.15.1，这是 faster-qwen3-tts 验证过、本项目实测过的版本。5.17 及更新的版本装得上但装载模型时会失败；5.16 未经实测。装的不是 5.15.1 时，「运行环境」页标为版本不兼容。
+
+然后安装英语模型并启动：
+
+```powershell
 python -m spacy download en_core_web_sm
+```
+
+```powershell
 tts-faster-runner serve --open
 ```
 
-`qwen-cuda` 只在装有图灵显卡（RTX 20 系列）的电脑上有用，其他电脑只安装 `".[kokoro]"`。只使用 Qwen3-TTS 时，安装 `".[qwen-cuda]"`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。Kokoro v1.1-zh 的普通话里夹带英文时，装有 `en_core_web_sm` 读得最准，没有时改用 espeak 读出英文。从 GitHub Releases 下载 wheel，或把自己构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.0-py3-none-any.whl[qwen-cuda,kokoro]"`。也可以通过 `python -m tts_faster_runner serve` 启动。
+没有图灵或更新显卡的电脑只安装 `".[kokoro]"`。只使用 Qwen3-TTS 时去掉 `kokoro`。只使用 Kokoro 时，安装 `".[kokoro]"`；要用美式英语和英式英语音色，还要安装 `en_core_web_sm`。Kokoro v1.1-zh 的普通话里夹带英文时，装有 `en_core_web_sm` 读得最准，没有时改用 espeak 读出英文。从 GitHub Releases 下载 wheel，或把自己构建的 wheel 交给用户时，安装命令为 `python -m pip install "tts_faster_runner-0.1.0-py3-none-any.whl[qwen-cuda,kokoro]"`（用 PyTorch 路径时换成 `qwen-torch`，并先装 CUDA 版 PyTorch）。也可以通过 `python -m tts_faster_runner serve` 启动。
 
-程序只检测运行环境，不负责安装。检测从设备开始：电脑上的显卡决定能运行哪些推理后端，「运行环境」页只列出这台电脑能运行的推理后端和它们的依赖，分推理后端、运行框架、依赖库和设备显示检测结果，缺少的组件下有可以展开的「安装命令」，给出可以复制的 PowerShell 命令。没有图灵显卡的电脑不列出 qwentts.cpp。Qwen3-TTS 需要支持 CUDA 12 的 NVIDIA 驱动。缺少某个语言需要的依赖库时，只有这个语言不可选，例如没有 spaCy 英语模型时，Kokoro 的美式英语和英式英语不可选。
+程序只检测运行环境，不负责安装。检测从设备开始：电脑上的显卡决定能运行哪些推理后端，「运行环境」页只列出这台电脑能运行的推理后端和它们的依赖，分推理后端、运行框架、依赖库和设备显示检测结果，缺少的组件下有可以展开的「安装命令」，给出可以复制的 PowerShell 命令。没有图灵显卡的电脑不列出 qwentts.cpp，没有图灵或更新显卡的电脑不列出 faster-qwen3-tts。qwentts.cpp 需要支持 CUDA 12 的 NVIDIA 驱动。缺少某个语言需要的依赖库时，只有这个语言不可选，例如没有 spaCy 英语模型时，Kokoro 的美式英语和英式英语不可选。
 
 PyTorch 有 CPU 版和 CUDA 版，一个 Python 环境里只能装其中一种。CPU 版体积小，只能用 CPU；CUDA 版体积大得多，CPU 和 NVIDIA 显卡都能用，在 CPU 上的速度与 CPU 版相同。有 NVIDIA 显卡时两种都能用，「运行环境」页并列给出两条安装命令，CUDA 版按显卡驱动支持的 CUDA 版本选择对应的构建。`pip install kokoro` 在没有装 PyTorch 时会装上 CPU 版，要让 Kokoro 用显卡，先装 CUDA 版 PyTorch；已经装了 CPU 版时，页面给出换装命令。PyTorch 的构建缺少某张显卡的架构时，这张显卡不出现在可选设备中，页面同样给出换装命令。
 
@@ -46,14 +71,14 @@ PyTorch 有 CPU 版和 CUDA 版，一个 Python 环境里只能装其中一种�
 
 | 模型族 | 模型 | 声音参数 | 推理后端与设备 |
 | --- | --- | --- | --- |
-| Qwen3-TTS 0.6B、1.7B Base | GGUF Q8_0、GGUF Q4_K_M | 参考音克隆，可选仅使用音色 | qwentts.cpp，CUDA 显卡 |
-| Qwen3-TTS 0.6B、1.7B CustomVoice | GGUF Q8_0、GGUF Q4_K_M | 内置音色，1.7B 可加声音描述 | qwentts.cpp，CUDA 显卡 |
-| Qwen3-TTS 1.7B VoiceDesign | GGUF Q8_0、GGUF Q4_K_M | 声音描述 | qwentts.cpp，CUDA 显卡 |
-| Kokoro v1.0、v1.1-zh | PyTorch FP32 | 普通话、美式英语、英式英语的内置音色 | kokoro（PyTorch），CPU 或 CUDA 显卡 |
+| Qwen3-TTS 0.6B、1.7B Base | GGUF Q8_0、GGUF Q4_K_M、Safetensors BF16 | 参考音克隆，可选仅使用音色 | GGUF 用 qwentts.cpp（图灵显卡），BF16 用 faster-qwen3-tts（图灵及更新） |
+| Qwen3-TTS 0.6B、1.7B CustomVoice | GGUF Q8_0、GGUF Q4_K_M、Safetensors BF16 | 内置音色，1.7B 可加声音描述 | 同上 |
+| Qwen3-TTS 1.7B VoiceDesign | GGUF Q8_0、GGUF Q4_K_M、Safetensors BF16 | 声音描述 | 同上 |
+| Kokoro v1.0、v1.1-zh | PTH FP32 | 普通话、美式英语、英式英语的内置音色 | kokoro（PyTorch），CPU 或 CUDA 显卡 |
 
-Qwen3-TTS 的语言是汉语、英语、日语、韩语、德语、法语、俄语、葡萄牙语、西班牙语和意大利语。同一量化的 Qwen3-TTS 模型共用一份 12Hz tokenizer，下载时已有就复用，删除某个模型时保留其他模型仍要用的文件。Kokoro 的可用音色取决于权重包里实际带有的音色文件。下载使用模型清单中固定的仓库修订版本。
+Qwen3-TTS 的语言是汉语、英语、日语、韩语、德语、法语、俄语、葡萄牙语、西班牙语和意大利语。同一量化的 GGUF 模型共用一份 12Hz tokenizer，下载时已有就复用，删除某个模型时保留其他模型仍要用的文件。Safetensors BF16 模型按官方仓库的布局各带一份，单个模型 2.5 GB（0.6B）或 4.5 GB（1.7B）。Kokoro 的可用音色取决于权重包里实际带有的音色文件。下载使用模型清单中固定的仓库修订版本。
 
-指定已有文件时，程序读取文件自带的信息确认它属于哪个模型，而不比对字节，所以在本地从原始权重转换出的同一份 GGUF 也能使用。GGUF 看文件头里的架构、尺寸、类型和量化；Kokoro 权重看官方文件的哈希。指定的文件被移走后，模型显示「文件失效」，用到它的语音暂时不可用。设计取舍见[设计文档](docs/DESIGN.md)。[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) · [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) · [Misaki](https://github.com/hexgrad/misaki)
+指定已有文件时，程序读取文件自带的信息确认它属于哪个模型，而不比对字节，所以在本地从原始权重转换出的同一份 GGUF 也能使用。GGUF 看文件头里的架构、尺寸、类型和量化；Safetensors BF16 看 `config.json` 里的类型和尺寸以及权重的数据类型，指定的目录要保持官方仓库的布局（含 `speech_tokenizer` 子目录），Hugging Face 缓存里的快照目录可以直接用；Kokoro 权重看官方文件的哈希。指定的文件被移走后，模型显示「文件失效」，用到它的语音暂时不可用。设计取舍见[设计文档](docs/DESIGN.md)。[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) · [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) · [Misaki](https://github.com/hexgrad/misaki)
 
 ## 接入客户端
 
@@ -100,7 +125,7 @@ qwentts = 'D:\TTS\QwenRuntime\Scripts\python.exe'
 kokoro = 'D:\TTS\KokoroRuntime\Scripts\python.exe'
 ```
 
-`runtime_python` 可省略，按推理后端指定独立的 Python 环境，键名是 `qwentts` 和 `kokoro`。指定后，推理后端的运行框架和依赖库都在那个环境中检测，推理也在那里进行，需要在其中安装推理后端及其依赖库。同一设备一次保留一个已加载的模型，换模型时重新加载，所以常用的两条语音最好分在不同设备上，例如 Kokoro 用 CPU、Qwen3-TTS 用显卡。RTF 是本次服务端耗时（含排队、合成和编码）除以音频时长，低于 1 代表生成比播放快。首次使用一条语音时，耗时包含模型加载。
+`runtime_python` 可省略，按推理后端指定独立的 Python 环境，键名是 `qwentts`、`faster-qwen3-tts` 和 `kokoro`。指定后，推理后端的运行框架和依赖库都在那个环境中检测，推理也在那里进行，需要在其中安装推理后端及其依赖库。同一设备一次保留一个已加载的模型，换模型时重新加载，所以常用的两条语音最好分在不同设备上，例如 Kokoro 用 CPU、Qwen3-TTS 用显卡。RTF 是本次服务端耗时（含排队、合成和编码）除以音频时长，低于 1 代表生成比播放快。首次使用一条语音时，耗时包含模型加载。
 
 ## 开发
 

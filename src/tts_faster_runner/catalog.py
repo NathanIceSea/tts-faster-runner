@@ -23,6 +23,26 @@ QWEN_FILE_SIZES = {
     "qwen-talker-1.7b-voicedesign-Q8_0.gguf": 2042833824, "qwen-talker-1.7b-voicedesign-Q4_K_M.gguf": 1182630816,
     "qwen-tokenizer-12hz-Q8_0.gguf": 291150624, "qwen-tokenizer-12hz-Q4_K_M.gguf": 254974752,
 }
+# The official Qwen3-TTS weights, run by the PyTorch backend: repository revision and the sizes of the files that
+# differ between checkpoints (the weights and config.json).
+QWEN_TORCH_CHECKPOINTS = {
+    ("0.6B", "base"): ("5d83992436eae1d760afd27aff78a71d676296fc", 1829344272, 4494),
+    ("1.7B", "base"): ("fd4b254389122332181a7c3db7f27e918eec64e3", 3857413744, 4494),
+    ("0.6B", "customvoice"): ("85e237c12c027371202489a0ec509ded67b5e4b5", 1811626576, 4908),
+    ("1.7B", "customvoice"): ("0c0e3051f131929182e2c023b9537f8b1c68adfe", 3833402552, 4908),
+    ("1.7B", "voicedesign"): ("5ecdb67327fd37bb2e042aab12ff7391903235d3", 3833402552, 4421),
+}
+# The files every checkpoint repository shares by size: text tokenizer, preprocessing and the 12Hz speech tokenizer.
+QWEN_TORCH_COMMON_FILES = (
+    ("generation_config", "generation_config.json", 245),
+    ("preprocessor", "preprocessor_config.json", 127),
+    ("tokenizer_config", "tokenizer_config.json", 7344),
+    ("vocab", "vocab.json", 2776833),
+    ("merges", "merges.txt", 1671839),
+    ("codec", "speech_tokenizer/model.safetensors", 682293092),
+    ("codec_config", "speech_tokenizer/config.json", 2336),
+    ("codec_preprocessor", "speech_tokenizer/preprocessor_config.json", 234),
+)
 KOKORO_LANGUAGES = ("z", "a", "b")
 # Default preview text for each language value, so a voice can be heard before anything is typed.
 CHINESE_SAMPLE = "清晨六点，山谷里响起了钟声。雾气慢慢散开，远处的村庄露出了屋顶。"
@@ -61,6 +81,8 @@ class Library:
     modules: tuple[str, ...]
     install: str
     languages: tuple[str, ...] = ()
+    # The one version that works, when others install but fail at run time.
+    version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,9 +95,12 @@ class Backend:
     module: str
     install: str
     libraries: tuple[Library, ...]
-    # Compute capabilities of the graphics cards the installed build runs on; None leaves it to the framework,
-    # which reports the cards its own build supports.
-    capabilities: tuple[str, ...] | None = None
+    # Compute capabilities of the graphics cards the backend is offered on, lowest and highest; None for no limit,
+    # which leaves it to the framework to report the cards its own build supports.
+    min_capability: tuple[int, int] | None = None
+    max_capability: tuple[int, int] | None = None
+    # Device kinds, when the backend uses fewer than its framework can.
+    devices: tuple[str, ...] | None = None
     # What the machine needs for this backend; a machine without it is not offered the backend at all.
     requires: Text | None = None
 
@@ -87,6 +112,13 @@ FRAMEWORKS = {
 NUMPY = Library("numpy", "NumPy", ("numpy",), "pip install numpy")
 SCIPY = Library("scipy", "SciPy", ("scipy",), "pip install scipy")
 MISAKI = Library("misaki", "misaki", ("misaki",), 'pip install "misaki==0.9.4"')
+QWEN_TTS = Library("qwen-tts", "qwen-tts", ("qwen_tts",), 'pip install "qwen-tts-hf>=0.1.1.post1,<0.2"')
+TORCHAUDIO = Library("torchaudio", "torchaudio", ("torchaudio",), "pip install torchaudio")
+# The version faster-qwen3-tts verified and the one tested here; qwen-tts declares any 5.x from it on. From 5.17,
+# transformers lets the RoPE default qwen-tts registers override Mimi's own, and loading fails. 5.16 looks
+# unaffected in its source but has not been run.
+TRANSFORMERS = Library("transformers", "transformers", ("transformers",), 'pip install "transformers==5.15.1"',
+                       version="5.15.1")
 MISAKI_ZH = Library("misaki-zh", Text("library.misaki-zh"), ("jieba", "pypinyin", "cn2an"), 'pip install "misaki[zh]==0.9.4"', ("z",))
 MISAKI_EN = Library("misaki-en", Text("library.misaki-en"), ("spacy", "num2words"), 'pip install "misaki[en]==0.9.4"', ("a", "b"))
 SPACY_EN = Library("en-core-web-sm", Text("library.en-core-web-sm"), ("en_core_web_sm",), "spacy download en_core_web_sm", ("a", "b"))
@@ -95,7 +127,13 @@ BACKENDS = {
     # and tested on. Newer cards would have to compile its kernels from PTX at first use, untested and slow.
     "qwentts": Backend("qwentts", "qwentts.cpp", "ggml", "realtimetts-qwen-native", "qwentts_cpp",
                        'pip install "realtimetts-qwen-native[cuda12]==0.2.3"', (NUMPY, SCIPY),
-                       capabilities=("7.5",), requires=Text("backend.qwentts.requires")),
+                       min_capability=(7, 5), max_capability=(7, 5), requires=Text("backend.qwentts.requires")),
+    # Qwen3-TTS on PyTorch with the CUDA graphs of faster-qwen3-tts, from Turing on: the one Qwen3-TTS backend on
+    # newer cards, and a second one beside qwentts.cpp on Turing.
+    "faster-qwen3-tts": Backend("faster-qwen3-tts", "faster-qwen3-tts", "pytorch", "faster-qwen3-tts",
+                                "faster_qwen3_tts", 'pip install "faster-qwen3-tts==0.5.4" "transformers==5.15.1"',
+                                (QWEN_TTS, TRANSFORMERS, TORCHAUDIO, NUMPY, SCIPY), min_capability=(7, 5), devices=("cuda",),
+                                requires=Text("backend.faster-qwen3-tts.requires")),
     "kokoro": Backend("kokoro", "kokoro", "pytorch", "kokoro", "kokoro", 'pip install "kokoro==0.9.4"',
                       (MISAKI, MISAKI_ZH, MISAKI_EN, SPACY_EN, NUMPY, SCIPY)),
 }
@@ -105,22 +143,34 @@ TORCH_CUDA_BUILDS = (("13.4", "cu134"), ("13.2", "cu132"), ("13.0", "cu130"), ("
 TORCH_INDEX = "https://download.pytorch.org/whl/"
 
 
+def device_kinds(backend):
+    spec = BACKENDS[backend]
+    return spec.devices or FRAMEWORKS[spec.framework].devices
+
+
 def valid_device(backend, device):
-    kinds = FRAMEWORKS[BACKENDS[backend].framework].devices
+    kinds = device_kinds(backend)
     return (device == "cpu" and "cpu" in kinds) or ("cuda" in kinds and bool(CUDA_DEVICE.fullmatch(device or "")))
 
 
+def compute_capability(gpu):
+    """A card's compute capability as a pair that compares by generation; (0, 0) when the driver did not say."""
+    return tuple(int(part) for part in (gpu.get("capability") or "0.0").split("."))
+
+
 def usable_gpus(backend, gpus):
-    """The detected graphics cards a backend's build can run on, before its framework has been checked."""
+    """The detected graphics cards a backend is offered on, before its framework has been checked."""
     spec = BACKENDS[backend]
-    if "cuda" not in FRAMEWORKS[spec.framework].devices:
+    if "cuda" not in device_kinds(backend):
         return []
-    return [gpu for gpu in gpus if spec.capabilities is None or gpu.get("capability") in spec.capabilities]
+    return [gpu for gpu in gpus
+            if (spec.min_capability is None or compute_capability(gpu) >= spec.min_capability)
+            and (spec.max_capability is None or compute_capability(gpu) <= spec.max_capability)]
 
 
 def supported(backend, gpus):
     """Whether this machine can run a backend at all: on the CPU, or on one of its graphics cards."""
-    return "cpu" in FRAMEWORKS[BACKENDS[backend].framework].devices or bool(usable_gpus(backend, gpus))
+    return "cpu" in device_kinds(backend) or bool(usable_gpus(backend, gpus))
 
 
 def _version(text):
@@ -233,7 +283,8 @@ STYLE = Param("instructions", "text", False, help=Text("param.instructions.style
               placeholder=Text("param.instructions.style.placeholder"))
 
 
-def qwen_models(size, kind):
+def qwen_family(size, kind):
+    """The family and parameters every weight format of a checkpoint shares."""
     title = {"base": "Base", "customvoice": "CustomVoice", "voicedesign": "VoiceDesign"}[kind]
     family = Family(f"qwen3-tts-12hz-{size.lower()}-{kind}", f"Qwen3-TTS {size} {title}")
     params = (language(QWEN_LANGUAGES),) + {
@@ -241,6 +292,11 @@ def qwen_models(size, kind):
         "customvoice": (SPEAKER, STYLE) if size == "1.7B" else (SPEAKER,),
         "voicedesign": (DESIGN,),
     }[kind]
+    return family, params
+
+
+def qwen_models(size, kind):
+    family, params = qwen_family(size, kind)
     for quant in ("Q8_0", "Q4_K_M"):
         talker = f"qwen-talker-{size.lower()}-{kind}-{quant}.gguf"
         codec = f"qwen-tokenizer-12hz-{quant}.gguf"
@@ -259,6 +315,25 @@ def qwen_models(size, kind):
                     QWEN_REPO, QWEN_REVISION, files, ("qwentts",), params, "qwen", 270)
 
 
+def qwen_torch_model(size, kind):
+    """The official weights of the same checkpoint, for the PyTorch backend: the family's parameters, its own
+    files. The facts in config.json and the weights' data type tell the checkpoints apart."""
+    revision, weights_size, config_size = QWEN_TORCH_CHECKPOINTS[size, kind]
+    family, params = qwen_family(size, kind)
+    title = {"base": "Base", "customvoice": "CustomVoice", "voicedesign": "VoiceDesign"}[kind]
+    files = (
+        FileSpec("weights", "model.safetensors", weights_size, (("safetensors.dtype", "BF16"),)),
+        FileSpec("config", "config.json", config_size, (
+            ("model_type", "qwen3_tts"), ("tts_model_type", {"base": "base", "customvoice": "custom_voice",
+                                                           "voicedesign": "voice_design"}[kind]),
+            ("tts_model_size", {"0.6B": "0b6", "1.7B": "1b7"}[size]), ("tokenizer_type", "qwen3_tts_tokenizer_12hz"),
+        )),
+        *(FileSpec(role, path, file_size) for role, path, file_size in QWEN_TORCH_COMMON_FILES),
+    )
+    return Model(f"{family.id}-safetensors-bf16", family, "Safetensors BF16", "safetensors", "BF16",
+                 f"Qwen/Qwen3-TTS-12Hz-{size}-{title}", revision, files, ("faster-qwen3-tts",), params, "qwen-torch", 270)
+
+
 def kokoro_model(version, repo, revision, weight, size, sha256, config_size, voices_size):
     family = Family(f"kokoro-{version}", f"Kokoro {version}")
     files = (
@@ -266,16 +341,14 @@ def kokoro_model(version, repo, revision, weight, size, sha256, config_size, voi
         FileSpec("config", "config.json", config_size),
         FileSpec("voices", "voices", voices_size),
     )
-    return Model(f"kokoro-{version}-pytorch-fp32", family, "PyTorch FP32", "pytorch", "FP32", repo, revision,
+    return Model(f"kokoro-{version}-pth-fp32", family, "PTH FP32", "pth", "FP32", repo, revision,
                  files, ("kokoro",), (language(KOKORO_LANGUAGES), SPEAKER), "kokoro", 155)
 
 
+# Families in order, each with its GGUF models and then its PyTorch model.
 MODELS = {model.id: model for model in (
-    *qwen_models("0.6B", "base"),
-    *qwen_models("1.7B", "base"),
-    *qwen_models("0.6B", "customvoice"),
-    *qwen_models("1.7B", "customvoice"),
-    *qwen_models("1.7B", "voicedesign"),
+    *(model for size, kind in QWEN_TORCH_CHECKPOINTS
+      for model in (*qwen_models(size, kind), qwen_torch_model(size, kind))),
     kokoro_model("v1.0", "hexgrad/Kokoro-82M", "f3ff3571791e39611d31c381e3a41a3af07b4987", "kokoro-v1_0.pth",
                  327212226, "496dba118d1a58f5f3db2efc88dbdc216e0483fc89fe6e47ee1f2c53f18ad1e4", 2351, 18843291),
     kokoro_model("v1.1-zh", "hexgrad/Kokoro-82M-v1.1-zh", "01e7505bd6a7a2ac4975463114c3a7650a9f7218",

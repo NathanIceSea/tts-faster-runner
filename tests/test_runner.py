@@ -1,4 +1,5 @@
 import io
+import json
 from pathlib import Path
 import re
 import socket
@@ -20,7 +21,7 @@ from tts_faster_runner.inference import RollingLog
 from tts_faster_runner.messages import Text
 from tts_faster_runner.service import Runner, partial_name
 from tts_faster_runner.text import plan_text
-from tts_faster_runner.worker import token_phonemes
+from tts_faster_runner.worker import QwenTorch, token_phonemes
 
 BASE_Q8 = "qwen3-tts-12hz-0.6b-base-gguf-q8_0"
 LARGE_Q8 = "qwen3-tts-12hz-1.7b-base-gguf-q8_0"
@@ -201,7 +202,7 @@ def test_voice_generation_and_sample_flow(server, tmp_path):
     preview = {model["id"]: model["sample_texts"] for model in ok(client.get("/admin/api/state"))["models"]}
     assert preview[BASE_Q8]["Chinese"].startswith("清晨") and set(preview[BASE_Q8]) == {
         value for value, _ in MODELS[BASE_Q8].param("language").options}
-    assert set(preview["kokoro-v1.0-pytorch-fp32"]) == {"z", "a", "b"}
+    assert set(preview["kokoro-v1.0-pth-fp32"]) == {"z", "a", "b"}
 
     speech = {"model": "tts-1", "input": "窗外的风轻了。", "voice": {"id": large["id"]}, "response_format": "wav"}
     result = client.post("/v1/audio/speech", json=speech | {"speed": 2})
@@ -259,7 +260,8 @@ def test_environment_is_reported_layer_by_layer(server):
     # The CPU build cannot reach the card: switching to the CUDA build the driver supports is offered.
     assert view["framework"]["unusable"] == [{"id": "cuda:0", "name": "GPU"}] and view["framework"]["unusable_reason"] == ""
     assert [option["command"] for option in view["framework"]["install"]] == [
-        "& 'C:/py/python.exe' -m pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu134"]
+        "& 'C:/py/python.exe' -m pip uninstall -y torch; "
+        "& 'C:/py/python.exe' -m pip install torch --index-url https://download.pytorch.org/whl/cu134"]
     # A missing optional library blocks only the languages it serves, not the backend.
     assert view["state"] == "ready" and view["unavailable_languages"] == {"a": "en-core-web-sm", "b": "en-core-web-sm"}
     spacy = next(library for library in view["libraries"] if library["id"] == "en-core-web-sm")
@@ -615,7 +617,7 @@ def test_pytorch_is_offered_in_both_builds_where_both_run():
     cuda_build = {"state": "ready", "build": "CUDA 12.6", "devices": [{"id": "cpu", "name": "CPU"}]}
     install, unusable, help_text = service.framework_advice("kokoro", cuda_build, [TURING | {"cuda": "12.9"}], "& 'py' -m ")
     assert unusable == [{"id": "cuda:0", "name": "GPU"}] and help_text == ""
-    assert install[0]["command"].endswith("--force-reinstall torch --index-url https://download.pytorch.org/whl/cu128")
+    assert install[0]["command"].endswith("pip install torch --index-url https://download.pytorch.org/whl/cu128")
     install, unusable, help_text = service.framework_advice("kokoro", cuda_build, [TURING | {"cuda": "12.4"}], "& 'py' -m ")
     assert install == [] and help_text == Text("framework.pytorch.driverTooOld")
     # qwentts.cpp installs its own framework.
@@ -647,3 +649,119 @@ def test_pytorch_offers_only_cards_its_build_has_code_for(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda, __version__="2.6.0+cu126",
                                                                version=types.SimpleNamespace(cuda="12.6")))
     assert probes.pytorch()["devices"] == [{"id": "cpu", "name": "CPU"}, {"id": "cuda:0", "name": "RTX 2080"}]
+
+
+def torch_checkpoint(directory, model_id, dtype="BF16"):
+    """A PyTorch model folder with the official layout: config facts and a safetensors header, no real weights."""
+    for spec in MODELS[model_id].files:
+        path = directory / spec.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if spec.path.endswith(".safetensors"):
+            header = json.dumps({"__metadata__": {"format": "pt"},
+                                 "weight": {"dtype": dtype if spec.role == "weights" else "F32", "shape": [1],
+                                            "data_offsets": [0, 2]}}).encode()
+            path.write_bytes(struct.pack("<Q", len(header)) + header + b"\0\0")
+        elif spec.path.endswith(".json"):
+            path.write_text(json.dumps(dict(spec.expect)), encoding="utf-8")
+        else:
+            path.write_text("a b", encoding="utf-8")
+
+
+def test_pytorch_checkpoints_are_told_apart_by_config_and_data_type(server, tmp_path):
+    client, runner, _ = server
+    design = "qwen3-tts-12hz-1.7b-voicedesign-safetensors-bf16"
+    torch_checkpoint(tmp_path / "hub" / "design", design)
+    found = ok(client.post("/admin/api/scan", json={"path": str(tmp_path / "hub")}))["models"]
+    assert [entry["model_id"] for entry in found] == [design]
+    torch_checkpoint(tmp_path / "other", design, dtype="F16")
+    answer = client.put(f"/admin/api/models/{design}/location", json={"path": str(tmp_path / "other")})
+    assert answer.status_code == 400 and "数据类型是 F16，需要 BF16" in answer.json()["error"]["message"]
+    # A folder of another checkpoint says which fact differs.
+    torch_checkpoint(tmp_path / "base", "qwen3-tts-12hz-1.7b-base-safetensors-bf16")
+    answer = client.put(f"/admin/api/models/{design}/location", json={"path": str(tmp_path / "base")})
+    assert answer.status_code == 400 and "类型是 base，需要 voice_design" in answer.json()["error"]["message"]
+
+
+def test_turing_runs_both_qwen_backends_and_newer_cards_only_pytorch(tmp_path):
+    ada = TURING | {"id": "cuda:1", "name": "RTX 4090", "capability": "8.9"}
+    pascal = TURING | {"capability": "6.1"}
+
+    def both(backend):
+        report = probe(backend)
+        report["framework"]["devices"] = [{"id": "cpu", "name": "CPU"}, {"id": "cuda:0", "name": "GPU"},
+                                          {"id": "cuda:1", "name": "RTX 4090"}]
+        return report
+
+    for case, (gpus, qwentts, torch_devices) in enumerate((
+            ((TURING,), ["cuda:0"], ["cuda:0"]), ((ada,), None, ["cuda:1"]), ((pascal,), None, None),
+            ((TURING, ada), ["cuda:0"], ["cuda:0", "cuda:1"]))):
+        runner = Runner(Settings.read(tmp_path / f"data-{case}"), StubAudio(), both,
+                        lambda gpus=gpus: {"cpu": {}, "gpus": list(gpus)})
+        try:
+            runner.detect(wait=True)
+            backends = runner.state()["backends"]
+            for key, devices in (("qwentts", qwentts), ("faster-qwen3-tts", torch_devices)):
+                if devices is None:
+                    assert backends[key]["state"] == "unsupported"
+                else:
+                    assert backends[key]["state"] == "ready"
+                    # Never the CPU, only the cards of the backend's generation.
+                    assert [device["id"] for device in backends[key]["devices"]] == devices
+        finally:
+            runner.close()
+
+
+def test_a_card_backend_needs_the_cuda_build():
+    ada = TURING | {"capability": "8.9"}
+    view = service.environment_view("faster-qwen3-tts", {
+        "python": "py", "backend": {"state": "ready", "version": "0.5.4", "installed": True},
+        "framework": {"state": "ready", "version": "2.15.0", "build": "CPU", "devices": [{"id": "cpu", "name": "CPU"}]},
+        "libraries": [{"state": "ready"} for _ in BACKENDS["faster-qwen3-tts"].libraries]}, "py", hardware(ada))
+    assert view["state"] == "unavailable" and view["devices"] == []
+    assert view["message"] == Text("probe.noUsableCard", framework="PyTorch")
+    assert view["framework"]["install"][0]["command"].endswith("pip install torch --index-url "
+                                                              "https://download.pytorch.org/whl/cu134")
+    missing = {"state": "unavailable", "installed": False}
+    install, _, _ = service.framework_advice("faster-qwen3-tts", missing, [ada], "& 'py' -m ")
+    assert [option["label"] for option in install] == [Text("framework.pytorch.cuda")]
+    install, unusable, reason = service.framework_advice("faster-qwen3-tts", missing, [ada | {"cuda": "12.0"}], "& 'py' -m ")
+    assert install == [] and unusable and reason == Text("framework.pytorch.driverTooOld")
+
+
+def test_the_pytorch_engine_passes_each_voice_to_its_method():
+    calls = []
+
+    class Runtime:
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: calls.append((name, args, kwargs)) or ([np.zeros(10)], 24000)
+
+    engine = QwenTorch.__new__(QwenTorch)
+    seeds = []
+    engine.torch, engine.runtime = types.SimpleNamespace(manual_seed=seeds.append), Runtime()
+    sample = {"path": "ref.wav", "transcript": "今天晴天。"}
+    engine.render("你好", {"language": "Chinese", "speaker_only": False}, sample, 7)
+    engine.render("你好", {"language": "Chinese", "speaker_only": True}, sample, 8)
+    engine.render("hi", {"language": "English", "speaker": "ryan"}, None, 9)
+    engine.render("你好", {"language": "Chinese", "instructions": "温和"}, None, 10)
+    assert seeds == [7, 8, 9, 10]
+    assert [name for name, _, _ in calls] == [
+        "generate_voice_clone", "generate_voice_clone", "generate_custom_voice", "generate_voice_design"]
+    assert calls[0][2] == {"ref_audio": "ref.wav", "xvec_only": False, "ref_text": "今天晴天。"}
+    assert calls[1][2] == {"ref_audio": "ref.wav", "xvec_only": True, "ref_text": ""}
+    assert calls[2][1:] == (("hi", "ryan", "English"), {"instruct": None})
+    assert calls[3][1:] == (("你好", "温和", "Chinese"), {})
+
+
+def test_a_library_of_the_wrong_version_makes_the_backend_unavailable(monkeypatch):
+    versions = {"transformers": "5.24.1"}
+    monkeypatch.setattr(probes, "_version", lambda name: versions.get(name, "1.0"))
+    monkeypatch.setattr(probes.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setitem(probes.FRAMEWORK_CHECKS, "pytorch", lambda: {"version": "2", "build": "CUDA", "devices": []})
+    report = probes.check(BACKENDS["faster-qwen3-tts"])
+    library = next(item for item, spec in zip(report["libraries"], BACKENDS["faster-qwen3-tts"].libraries)
+                   if spec.id == "transformers")
+    assert library["state"] == "incompatible" and report["backend"]["state"] == "unavailable"
+    assert messages.render(messages.load(report["backend"]["message"]), "zh") == "transformers 5.24.1 版本不兼容"
+    versions["transformers"] = "5.15.1"
+    assert probes.check(BACKENDS["faster-qwen3-tts"])["backend"]["state"] == "ready"
+

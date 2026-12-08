@@ -99,8 +99,8 @@ export const SOURCE_KEYS = ['generated', 'recorded', 'uploaded'];
 export const sourceLabel = value => tOr('source.' + value, value);
 export const modelState = value => tOr('modelState.' + value, value);
 export const backendState = value => tOr('backendState.' + value, value);
-export const libraryState = value => t(value === 'ready' ? 'libraryState.ready' : 'libraryState.missing');
-export const tone = value => ({ready: 'ok', unavailable: 'bad', missing: 'bad', unsupported: 'bad'})[value] ?? 'warn';
+export const libraryState = value => t('libraryState.' + (['ready', 'incompatible'].includes(value) ? value : 'missing'));
+export const tone = value => ({ready: 'ok', unavailable: 'bad', missing: 'bad', unsupported: 'bad', incompatible: 'bad'})[value] ?? 'warn';
 
 export const deviceLabel = device => device.id === 'cpu' ? device.name : device.name + ' (' + device.id + ')';
 

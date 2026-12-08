@@ -65,10 +65,12 @@ def hardware():
 
 
 def _version(name):
+    """The version of the package, or of the one that provides the module of this name (qwen_tts)."""
     try:
         return metadata.version(name)
     except metadata.PackageNotFoundError:
-        return None
+        distribution = metadata.packages_distributions().get(name)
+        return metadata.version(distribution[0]) if distribution else None
 
 
 def ggml():
@@ -115,16 +117,21 @@ def check(backend):
         missing = [module for module in library.modules if importlib.util.find_spec(module) is None]
         versions = [f"{module} {_version(module)}" if len(library.modules) > 1 else _version(module)
                     for module in library.modules if module not in missing and _version(module)]
-        libraries.append({"id": library.id, "state": "missing" if missing else "ready",
-                          "version": " · ".join(versions), "missing": missing})
+        state = "missing" if missing else "ready"
+        if state == "ready" and library.version and _version(library.modules[0]) != library.version:
+            state = "incompatible"
+        libraries.append({"id": library.id, "state": state, "version": " · ".join(versions), "missing": missing})
     installed = importlib.util.find_spec(backend.module) is not None
     problems = [] if installed else [Text("probe.notInstalled", name=backend.package)]
     if framework["state"] != "ready":
         problems.append(Text("probe.frameworkUnavailable"))
-    required = [library.label for library, report in zip(backend.libraries, libraries)
-                if not library.languages and report["state"] != "ready"]
+    needed = [(library, report) for library, report in zip(backend.libraries, libraries) if not library.languages]
+    required = [library.label for library, report in needed if report["state"] == "missing"]
     if required:
         problems.append(Text("probe.missingLibraries", libraries=Joined(required)))
+    wrong = [f"{library.label} {report['version']}" for library, report in needed if report["state"] == "incompatible"]
+    if wrong:
+        problems.append(Text("probe.incompatibleLibraries", libraries=Joined(wrong)))
     return {
         "python": sys.executable,
         "backend": {"state": "unavailable" if problems else "ready", "version": _version(backend.package) or "",

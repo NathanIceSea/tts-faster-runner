@@ -24,6 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 kokoro = ["kokoro==0.9.4", "misaki[en,zh]==0.9.4"]
 qwen-cuda = ["realtimetts-qwen-native[cuda12]==0.2.3"]
+qwen-torch = ["faster-qwen3-tts==0.5.4", "transformers==5.15.1"]
 test = ["httpx>=0.27,<1", "pytest>=8,<10"]
 
 [project.scripts]

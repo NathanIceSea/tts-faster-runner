@@ -42,6 +42,38 @@ class Qwen:
         return self.runtime.synthesize(text=text, **options)
 
 
+class QwenTorch:
+    """Qwen3-TTS from the official weights on PyTorch, with the CUDA graphs of faster-qwen3-tts."""
+    def __init__(self, model, paths, device):
+        import torch
+        if not device.startswith("cuda:") or not torch.cuda.is_available():
+            raise RunnerError(Text("error.torchNoCuda"), "runtime_unavailable", 503)
+        # Everything is read from the model's own folder; nothing is fetched.
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        from faster_qwen3_tts import FasterQwen3TTS
+        self.torch = torch
+        torch.cuda.set_device(device)
+        self.runtime = FasterQwen3TTS.from_pretrained(str(Path(paths["weights"]).parent), device=device,
+                                                      dtype=torch.bfloat16, attn_implementation="sdpa")
+        # Capture the CUDA graphs now. Capturing draws random numbers, which would otherwise happen inside the first
+        # generation and make it differ from later ones with the same seed.
+        self.runtime.warmup()
+
+    def render(self, text, params, sample, seed):
+        self.torch.manual_seed(seed)
+        language = params["language"]
+        if sample:
+            only = bool(params.get("speaker_only"))
+            audio, rate = self.runtime.generate_voice_clone(text, language, ref_audio=sample["path"], xvec_only=only,
+                                                            ref_text="" if only else sample["transcript"])
+        elif params.get("speaker"):
+            audio, rate = self.runtime.generate_custom_voice(text, params["speaker"], language,
+                                                             instruct=params.get("instructions") or None)
+        else:
+            audio, rate = self.runtime.generate_voice_design(text, params["instructions"], language)
+        return audio[0], rate
+
+
 class Kokoro:
     def __init__(self, model, paths, device):
         import torch
@@ -122,7 +154,7 @@ def token_phonemes(phonemes, tokens):
     return "".join(token.phonemes + (" " if token.whitespace else "") for token in tokens if token.phonemes).strip()
 
 
-ENGINES = {"qwen": Qwen, "kokoro": Kokoro}
+ENGINES = {"qwen": Qwen, "qwen-torch": QwenTorch, "kokoro": Kokoro}
 
 
 def run_worker(port):

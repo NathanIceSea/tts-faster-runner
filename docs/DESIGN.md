@@ -1,141 +1,235 @@
-# TTS Faster Runner 设计
+# TTS Faster Runner Design
 
-TTS Faster Runner 在本机运行 TTS 模型，把调好的声音保存成语音，供客户端按 ID 调用。用户在模型页准备模型，在语音里选定模型和运行环境并调整声音参数，用语音生成样本，再拿样本制作新的语音。客户端只需提交语音 ID 和要朗读的文字。
+TTS Faster Runner turns local speech synthesis models into voices that clients can use by ID. A voice author can tune and save a configuration in the browser, while a client can request audio through an OpenAI-compatible API. The service coordinates both entry points and delegates model loading and synthesis to workers.
 
-支持的平台是 Windows 和 Linux：两者都有 NVIDIA 驱动、qwentts.cpp 和 PyTorch 的发行包，个人服务器又多用 Linux；macOS 不在支持范围。两个平台上的行为一致，与系统有关的只有安装命令的写法和数据目录的默认位置。停止服务时，Ctrl+C 和系统发出的终止信号走同一套收尾，推理和下载的子进程随服务一起结束。
+```mermaid
+flowchart LR
+    Author["Voice author"] --> Admin["Management UI and API"]
+    Client["Client"] --> Speech["Speech API"]
+    Admin --> Runner["Runner service"]
+    Speech --> Runner
+    Runner -->|Dispatches synthesis| Worker["Inference worker for a device"]
+    Runner -->|Manages records and files| Storage["Local storage"]
+    Worker -->|Loads model weights| Storage
+```
 
-## 概念
+The [README](../README.md) provides installation steps, usage examples, and the support matrix. This document describes the product model, its workflows, and the mechanisms that enforce them.
 
-语音是整个产品的中心。模型和运行环境决定语音能怎样发声，声音参数决定发出什么样的声音。样本既是语音的产出，也是克隆语音的原料。
+## Product Model
 
-| 概念 | 含义 |
+A voice is the durable configuration at the center of the product. A specific model determines the inputs it accepts, a backend and device determine where it runs, and the voice parameters determine how it sounds. Audio produced while tuning can become a sample and serve as input for another voice.
+
+### System Scope
+
+Runner supports two users of the same synthesis service. The author chooses how a voice sounds and where it runs. The client selects a saved voice and supplies the text to speak.
+
+#### Local Voice Authoring
+
+The web interface lets an author prepare models and dependencies, tune voices, and build a library of reference audio. The Models and Runtime pages prepare the inputs to synthesis. Voices manages saved configurations, Studio provides a place to experiment, and Samples maintains the audio that can be reused. Status exposes the service's connection details, loaded models, and recent failures.
+
+Model execution and audio storage are local to the machine running Runner. That machine can be a desktop or a headless server, with the browser running on another device when LAN access is enabled.
+
+#### Client Speech Synthesis
+
+A client uses a voice ID to refer to a configuration the author has saved. The voice encapsulates model and runtime choices so integrations can keep the same reference as the author refines a voice.
+
+Clients can discover models and available voices and request rendered audio. This surface is designed for synthesis, with a small request contract that fits clients built for the OpenAI speech interface.
+
+### Voice Configuration
+
+Saved voices and Studio drafts use the same configuration structure. They carry a model, a backend and device, and the parameter values accepted by that model.
+
+#### Saved Voices and Stable IDs
+
+Saving a configuration as a voice gives it a name and an application-assigned ID. The name helps authors and clients recognize the voice, and the ID is the reference used for synthesis. Editing a voice preserves that ID, while creating a copy or saving a new voice gives the new configuration its own identity.
+
+#### Models and Model Families
+
+A model identifies a concrete set of weights by checkpoint, fine-tune, format, and quantization. Separate GGUF quantizations and a Safetensors release can therefore appear as separate models under the same family. The built-in catalog defines recognized models, and a deployment supplies the files for the entries it wants to run.
+
+A model family groups related entries on the Models page. The individual model defines its accepted voice parameters and backends, allowing variants to differ in supported features or available speakers.
+
+#### Backend and Device Selection
+
+A voice explicitly selects a backend that can load its model and a device that backend can drive. This gives the author control over where a voice runs and allows frequently used voices to be placed on different devices when that avoids repeated loads.
+
+The backend uses a framework such as GGML or PyTorch and may depend on additional libraries or language resources. The Runtime page exposes these layers for diagnosis. A voice stores the backend and device, while the Python environment that supplies their dependencies is configured for the deployment.
+
+#### Model-Specific Voice Parameters
+
+The model defines the fields the author can set and the values each field accepts. Language values map directly to the model's choices, while built-in speaker options depend on the model and its available voice files. A design model can require a description, a supported preset speaker model can accept optional style instructions, and a cloning model can accept a sample as reference audio.
+
+Cloning uses both the reference audio and its transcript when the author wants to reproduce aspects of the delivery. Timbre-only cloning uses the audio and allows the transcript to be empty.
+
+### Audio Assets
+
+Studio uses temporary audio for comparisons and the sample library holds audio the author intends to keep. Both can be played, while a saved sample can also become an input to a new configuration.
+
+#### Temporary Generations
+
+A generation pairs the audio from a Studio run with a record of the configuration used to produce it. Keeping several temporary results lets the author compare outcomes during a single tuning session.
+
+#### Saved Samples and Reference Audio
+
+A sample is saved audio with a name, transcript, and optional note. It can come from a recording, an upload, or a Studio generation. The sample record includes its creation time, duration, sample rate, and source. A sample saved from Studio also retains the generation's provenance.
+
+A cloning configuration refers to the sample by ID, which lets authors rename it and share the same reference across voices. Audio from a sample can be previewed before the author chooses it as a reference.
+
+## Product Workflows
+
+The author prepares the input assets and checks the runtime before tuning a voice. Runner applies the same availability rules when it displays saved voices and when it accepts a request to generate audio.
+
+### Preparing Models and Runtimes
+
+Model preparation establishes which weight files Runner can load. Runtime preparation establishes which backends and devices can use those files on the current machine.
+
+#### Downloaded and User-Provided Weights
+
+Each catalog entry can be supplied by a download from a pinned repository revision or by attaching existing files. Both paths make the same model entry ready once its required files pass verification. A directory scan can recognize several catalog entries at once, and the author confirms which matches to use.
+
+The model view shows the action that fits the current state. Runner can download, cancel, or retry a download. Files attached from an existing location are managed by the user, so the available actions edit or remove the association. If a recorded location becomes invalid, the model becomes unavailable and the saved association gives the author a starting point for repair.
+
+#### Model Identity Verification
+
+Verification checks the facts that distinguish the model entry. GGUF headers identify the architecture, model type, size, and quantization, with checks for the matching speech tokenizer. Official Qwen3-TTS Safetensors models use their repository layout and configuration together with the tensor data type. Kokoro uses a hash for its official weights and checks for the files needed by the model, including an available voice collection.
+
+Format-specific checks allow a compatible local GGUF conversion to be recognized by its metadata. Runner verifies downloaded and attached files when registering them. Later readiness checks use the recorded paths and check file presence, with expected sizes checked for downloaded files where the catalog provides them.
+
+#### Hardware and Dependency Detection
+
+Detection starts with the machine's hardware and probes the backends that can run on it. A probe checks the framework build, available devices, and libraries in the Python environment selected for that backend. A GPU enters the device choices only when the backend and framework can use that GPU. The Runtime page reports the CPU and the detected GPUs as devices, including NVIDIA driver and CUDA information with the corresponding GPU.
+
+Backend requirements and language-specific requirements are tracked separately. A missing required library blocks the backend, while a missing language resource blocks synthesis for the affected language and explains its availability in the editor. The page gives installation commands for components the user can add and offers CPU or CUDA builds of PyTorch where appropriate. The driver and supported GPU targets determine the eligible CUDA build, and the user controls installation and the size of the resulting environment.
+
+### Working with Voice Configurations
+
+Runner uses one set of configuration rules for editing saved voices and tuning drafts. The editor helps authors keep valid settings as they change models, and the service checks the submitted configuration before accepting it.
+
+#### Configuration Validity and Runtime Readiness
+
+Validity establishes whether a configuration can be saved. It requires a ready model, a supported backend, a valid device selection, and well-formed parameters. When detection has identified the backend's devices, the choice must match one of them. While detection is pending, Runner checks that the device type is compatible with the backend.
+
+Runtime readiness establishes whether a configuration can produce audio now. It also checks the current backend and device status, language requirements, and referenced sample or speaker files. The management view, client voice list, client synthesis, and Studio generation share that decision and its failure reasons. The management view can show a check in progress, while synthesis gives active detection a bounded time to finish before judging readiness.
+
+#### Parameter Compatibility When Switching Models
+
+On a model change, the editor carries over values the new model can still accept and resolves the rest using that model's defaults. It evaluates the new model's choices and available speaker files directly, so the same rule applies to a change within a family and a change across families.
+
+The device selection is resolved in the context of its backend. When the backend stays selected, the editor preserves the device choice and can flag it if detection reports the device missing. When the backend changes, the editor selects a device for the new backend and prefers the CPU when available. The resulting fields are visible before the author saves.
+
+#### Editing, Importing, and Saving as a New Voice
+
+Studio holds a draft that can start from custom settings or from a saved voice. The author chooses an import source and applies the import explicitly, which lets them browse saved voices while preserving their current draft. After an import, Studio can show that the draft differs from the selected saved configuration.
+
+Studio shares the voice editor for model, runtime, and parameter selection. Saving as a new voice asks for a name and registers a new ID. Updates to a voice that clients already call are made in the Voices page, where the author explicitly edits that saved configuration.
+
+### Generating and Reusing Audio
+
+A Studio run turns a draft and input text into audio for comparison. A client request resolves its voice ID to a saved configuration and uses the same validation and rendering path.
+
+#### Studio Preview and Client Requests
+
+Studio retains each successful run as a temporary result with its settings and timing. The author can listen to the results and load a previous configuration back into the editor. Client requests return audio directly to the caller, with the saved voice supplying the model and settings.
+
+For clients that expect a generic model name, `tts-1` delegates model selection to the voice. A request using an explicit compatible model can supply per-request instructions when that model accepts them. Such instructions apply to the request, and the saved configuration stays available as the base for later calls.
+
+#### Configuration Snapshots and Repeatability
+
+A Studio result records the model, backend, device, parameter values, text, and effective seed. Runner generates a random seed when the author leaves it blank. Reloading a result restores the configuration and seed so the author can repeat the run or change a single parameter for comparison.
+
+Repeatability depends on the same effective inputs, including the model files, runtime, and reference audio and transcript when used. The snapshot stores parameter values and the reference sample ID, along with the sample name at the time of generation. Audio and transcript are read from the referenced sample when it is used again, so changes to that sample can change a subsequent render. Capturing the run's configuration lets the result retain its meaning when a saved voice is renamed, edited, or deleted.
+
+#### Saving Samples and Using Them for Cloning
+
+Keeping an audio result is an explicit action. A successful save creates a sample with the result's provenance and removes the result from the transient list. The same sample validation applies to recordings, uploads, and saved results. Longer generations can still be played in Studio even when their duration exceeds the reference-sample limit.
+
+A saved sample can be opened in Studio as the reference for a ready cloning model, then used to create a new voice. For example, an author can generate candidates from a VoiceDesign description, save a preferred result, and use it as the reference for a Base model. A generated sample with a complete configuration can also be used to save that configuration as a new voice.
+
+## System Architecture
+
+Runner keeps request handling and durable state in the main service, and gives each active inference device its own worker process. This division lets the service share product rules across interfaces and manage loaded models at the device boundary.
+
+### Service Interfaces
+
+The management interface and client API serve different callers through separate listeners tied to the same service. Changes to a saved voice take effect for subsequent client requests that refer to it.
+
+#### Management Interface and Client API
+
+The management listener serves the web interface and its API for models, runtime detection, voices, samples, and Studio results. The client listener serves model and voice discovery and speech synthesis. Both expose health checks, so the admin view and external clients can monitor the service at their respective addresses.
+
+Management state refreshes more frequently during downloads and detection so the UI can present progress. During idle periods it checks connectivity less often and refreshes state when the connection returns.
+
+#### Authentication and Network Exposure
+
+Management requires authorization because it can change persistent records, expose local paths, and delete application-managed files. The startup link exchanges a persistent admin token for an HTTP-only browser cookie and redirects to an address without the token. Management requests also use an allowed host, and the admin API checks that a supplied browser origin matches the listener's origin.
+
+Both listeners bind to loopback by default. Setting a LAN address adds that address to both listeners for remote use on the local network. The client API is unauthenticated for compatibility with speech clients that accept an address, a model, and a voice ID. LAN deployment assumes a trusted network because this access uses plain HTTP.
+
+Microphone recording depends on the browser's secure-context rules. When a plain HTTP LAN page cannot use the microphone, authors can supply reference audio through file upload. The interface also provides a copy fallback for browsers that withhold the clipboard API on such pages.
+
+#### Locale-Independent Data and Localized Responses
+
+Model, backend, language, and parameter identifiers have stable meanings across languages. Runner stores these values as data and renders labels and configuration summaries for the current display language. User-entered names, transcripts, notes, and synthesis text keep the user's language.
+
+The browser translates its controls and sends its locale when requesting labels or errors from the server. Server-provided descriptions and structured errors also serve the CLI and client API. Keeping those messages with the service gives all consumers the same wording for a given outcome.
+
+### Inference Execution
+
+An inference backend adapts the model's expected input and output to a common synthesis operation. The service handles validation, request preparation, and audio delivery, leaving backend-specific preprocessing and model execution with the worker.
+
+#### Backend Strategy and Hardware Support
+
+The available backend paths reflect the model formats and the hardware they target. qwentts.cpp runs quantized Qwen3-TTS GGUF weights with a GGML CUDA build optimized for RTX Turing GPUs. The tested Turing build determines the GPUs that Runner offers for this path, and quantized weights reduce the memory needed for the model.
+
+The faster-qwen3-tts backend runs the official BF16 weights with PyTorch and CUDA Graphs on compatible NVIDIA GPUs, including Turing and newer generations. This path retains the official model format and reuses the upstream CUDA Graph implementation. Kokoro keeps the model's voice files and misaki language processing and can use either the CPU or a compatible CUDA device with PyTorch.
+
+#### Python Environment Binding
+
+A deployment can assign a Python interpreter to a backend. Probes and workers for that backend use the same selected interpreter, which keeps dependency detection aligned with execution. Backends without an explicit assignment use the interpreter running the main service.
+
+The current process launch adds Runner's package directory to the child's import path so the child can use the same application code. In a wheel installation that path is the main environment's package directory. As a result, selecting another interpreter changes where the backend runs, while imports can still resolve packages from the main environment. This matters when environments carry different builds of a dependency or use different Python versions.
+
+#### Text Segmentation and Audio Encoding
+
+The service segments long input at natural boundaries within the model's text limit. It keeps sentence punctuation and avoids breaking decimals, URLs, and supported word forms when choosing a cut point. The backend then applies its own tokenizer or phoneme pipeline and can segment further to satisfy its model's limits.
+
+For Kokoro Mandarin with embedded English, the worker uses the installed English pipeline when available, falls back to eSpeak, and can omit English words that it cannot convert to phonemes. That fallback lets Mandarin synthesis continue without initiating an installation. Dedicated English voices have their own dependency check.
+
+Workers return audio for the service to encode. Studio uses WAV for preview, while clients can request MP3, WAV, or raw PCM and can apply speed changes during output processing. Studio reports real-time factor as elapsed rendering time divided by audio duration, including device wait, model loading, synthesis, and encoding.
+
+#### Device Scheduling and Loaded Model Reuse
+
+Each active device has one worker slot and handles synthesis requests serially. Different devices can run independently. Requests with the same model, backend, device, and resolved weight files reuse the loaded worker. A change to any of those inputs replaces it, which bounds the device's loaded model state and makes repeated calls with the same configuration cheaper.
+
+Model loading and synthesis have a ten-minute worker communication timeout, which accommodates slow storage and substantial CPU work. Interrupted worker communication releases the slot so a later request can start a fresh worker. For seeded output, the worker passes a seed to the backend for each segment. The faster-qwen3-tts worker captures its CUDA Graph during loading so that graph setup happens before the first seeded synthesis call.
+
+### Persistence and Recovery
+
+Runner manages durable records and large files together. The database stores identities, settings, and relationships, while audio and model artifacts remain as files that can be loaded, played, or removed separately.
+
+#### Persistent Records and Temporary Files
+
+The configured data directory holds durable records and sample audio, with an optional separate location for managed model weights.
+
+| Stored data | Lifetime and owner |
 | --- | --- |
-| 模型族 | 由同一个训练检查点派生的一组模型，只在模型页用于分组 |
-| 模型 | 检查点、微调、格式和量化都已确定的一份权重，决定可用的运行环境和声音参数 |
-| 运行环境 | 运行模型所用的一组参数，以推理后端为首，设备等其余参数随前面的选择变化 |
-| 声音参数 | 模型接受的声音设置，例如语言、内置音色、声音描述和参考音 |
-| 语音 | 客户端按 ID 调用的对象，由模型、运行环境和声音参数组成 |
-| 试听配置 | 在「试听与生成」调整的模型、运行环境和声音参数，可以从语音导入，也可以另存为新语音 |
-| 生成结果 | 在「试听与生成」用试听配置生成、尚未保存的音频 |
-| 样本 | 保存下来的音频，附带逐字稿和备注；生成的样本还带有生成时的配置。可以用作参考音 |
+| Voices, sample metadata, external model locations, and registered downloads | SQLite records survive service restarts |
+| Saved sample audio and downloaded weights | Local files managed by Runner, with downloaded weights stored in the configured models directory |
+| User-provided weights | Files stay in the user's chosen location, and Runner stores the association |
+| Studio results | Audio is stored in temporary files and results are indexed in memory for the current service session |
 
-### 模型
+Registering a download follows file verification. Completion checks the job's identity and running state before recording readiness so Runner can drop a replaced job's result. Cancellation and failure leave the model available for another attempt, and failed verification or registration produces a failure status.
 
-模型指向一份确定的权重：检查点、微调、格式和量化任一项不同，就是不同的模型。例如 Qwen3-TTS 0.6B Base 的 GGUF Q8_0 和 GGUF Q4 是两个模型，同属模型族 Qwen3-TTS 0.6B Base。程序用模型清单预先定义所有模型，用户不能新增模型，只能让清单中的模型就绪。
+#### Sample References and Shared Model Files
 
-运行环境和声音参数都由模型决定，模型族不对其成员作任何约束。另一种做法是以检查点为模型，把格式和量化归到运行层，并要求同一检查点的所有变体接受同一套参数。这条约束在实际中站不住：不同格式需要不同的推理后端，微调可能改变内置音色表，本地权重包也可能只带了部分音色。因此选择落在确定的权重上，模型族只用于在模型页把相关的模型排在一起。离开模型页后，用户直接选择模型，模型名称中带有模型族名称，便于辨认。
+A saved voice's reference protects the sample from deletion. Voices that use a transcript also protect it from being cleared. Generation provenance can keep the original sample name for display, while a usable reference still requires the underlying sample.
 
-模型的身份由检查点、微调、格式和量化确定。校验按格式分别实现，读取文件自带的元数据，不比对字节。GGUF 文件头记录了架构、模型尺寸、模型类型、量化类型和配套的 tokenizer 类型，足以认出文件属于哪个模型。Qwen3-TTS 的 safetensors 权重按官方仓库的布局成组存放，配置文件记录了模型类型、尺寸和 tokenizer 类型，权重文件头记录了数据类型，同样足以认出来。Kokoro 的权重没有这类元数据，依靠文件名、配置文件和官方文件的哈希判断。不比对字节，是因为在本地从原始权重转换出的同一个模型，与下载源的文件大小相同而字节不同，按字节判断会把同一个模型拒之门外。下载固定到仓库的修订版本，由来源保证一致。
+A weight file can serve several model entries. For example, GGUF models at the same quantization can share a tokenizer from the same repository revision. Removing a download preserves files that other downloaded or attached models still reference. Runner releases workers that hold the model when its files are deleted or its binding changes, so subsequent requests load the current files.
 
-模型分为已就绪和未就绪两类。
+For managed files, Runner completes deletion of the required files before committing the corresponding record removal. If deletion fails, the record stays available for retry. Removing model files or a location keeps the saved voices, which can become available again when the files are restored.
 
-- **已下载**：程序下载到模型目录的权重，属于已就绪，可以删除。
-- **指定文件**：用户指定的已有文件，属于已就绪。程序只记录位置，可以查看、修改或移除路径，文件本身仍由用户管理。
-- **未就绪**：可以下载，或指定已有文件。下载中显示进度并可以取消，下载失败时说明原因并可以重试。指定的文件被移走或删除后，模型回到未就绪，保留原路径并提示修改。
+#### Startup Cleanup, Shutdown, and Diagnostics
 
-几个模型可以共用同一个文件，例如所有 Qwen3-TTS 12Hz 的 GGUF 模型共用一份 12Hz tokenizer；safetensors 模型按官方仓库的布局各带一份。下载时直接复用已有的共享文件，删除某个模型时保留其他模型仍要用的文件。模型被删除或文件失效后，用到它的语音标为不可用，不随之删除。删除前提示有几条语音在用。
+The service binds both listener sockets before it initializes Runner and clears stale temporary generations. A duplicate launch on the same endpoints therefore fails during binding, before it can remove the running service's preview files. During a session, Runner bounds the number of retained Studio results and removes the oldest when the limit is reached.
 
-### 运行环境
-
-运行环境是一组相互关联的参数。推理后端排在第一位，可选的推理后端由模型决定：GGUF 模型由 qwentts.cpp 运行，Qwen3-TTS 的官方 safetensors 权重由 faster-qwen3-tts 运行，Kokoro 的官方权重由 kokoro 运行。设备等后续参数的可选项取决于前面的选择和本机检测到的硬件。选择 qwentts.cpp 时可以选图灵架构的显卡；选择 faster-qwen3-tts 时可以选图灵及更新的显卡；选择 kokoro 时可以选 CPU，装有支持这张显卡的 CUDA 版 PyTorch 时还可以选显卡。推理后端也可以带有自己的参数。
-
-一台机器能提供哪些运行环境，由四类组成决定。
-
-| 组成 | 含义 | 决定什么 |
-| --- | --- | --- |
-| 推理后端 | 把某种格式的权重和声音参数变成音频的实现，例如 qwentts.cpp、kokoro | 模型能否运行 |
-| 运行框架 | 推理后端所依托的通用计算层，例如 GGML、PyTorch | 推理后端能用哪些设备 |
-| 依赖库 | 推理后端在运行框架之外需要的库和数据，例如 misaki、spaCy 英语模型 | 必需的依赖库缺失或版本不能用时推理后端不可用；只服务部分参数取值的依赖库缺失时，只有这些取值不可用 |
-| 设备 | 检测到的处理器、显卡及其计算能力和驱动 | 这台机器能运行哪些推理后端，以及运行框架实际能用的设备 |
-
-语音只选择推理后端和设备，运行框架和依赖库由推理后端决定，不由用户选择。格式决定推理后端，推理后端决定运行框架：同一个检查点换用 ONNX 运行，权重格式随之改变，那已经是另一个模型和另一个推理后端。所以四类组成只在「运行环境」页分开展示，用来说明每个推理后端为什么可用或不可用，选择路径保持简短。分开展示也让版本的含义明确，推理后端、运行框架和依赖库各自报告自己的版本。
-
-检测从设备开始。设备是机器上用户无法通过安装改变的事实，它决定哪些推理后端能在这里运行：推理后端的构建只覆盖一部分显卡，而机器上没有这样的显卡时，这个推理后端连同它的运行框架和依赖库都不检测、不列出，也不出现在任何选项里。这样页面只列出这台机器能用的推理后端和依赖，不引导用户安装注定用不上的组件。语音的选择顺序不受影响，仍然先选模型：格式已经决定了推理后端，设备只是最后需要合法的一项。
-
-运行框架和依赖库装在具体的 Python 环境里。每个推理后端可以使用独立的 Python 环境，程序在推理后端实际使用的 Python 中检测它的运行框架和依赖库。几个推理后端共用一个 Python 时，也共用其中的运行框架和依赖库。
-
-程序检测运行环境，不负责安装。推理后端依赖的包体积大，CUDA 版本又与显卡驱动相关，安装交给用户。缺少的组件旁给出可以直接运行的安装命令，按所在系统的 shell 书写，原理和取舍写在 README。推理后端的包装不进当前的 Python 版本时，只说明需要哪个版本，不给注定失败的命令。PyTorch 的 CPU 版和 CUDA 版在同一个 Python 中只能装一种；有 NVIDIA 显卡时两种都能运行，所以两条安装命令并列给出，各自写明能用什么，由用户选择，不默认 CUDA 版：CUDA 版体积大得多，只用 CPU 的用户不需要它。CUDA 版的命令按驱动支持的 CUDA 版本选择 PyTorch 的构建；驱动太旧、没有可用的构建时，只说明驱动不支持，不给命令。依赖库自己在缺失时联网下载的行为也要避开，程序在调用前先确认资源已经装好。
-
-设备由检测得出，用户不必手填设备编号。推理后端和设备的组合必须合法：推理后端只提供它的构建和运行框架实际能驱动的设备，而不是机器上有的全部硬件。qwentts.cpp 使用的预编译版本只带有图灵架构（计算能力 7.5）的机器码，是为图灵显卡调优和测试过的版本，所以只提供图灵显卡；更新的显卡只能在首次使用时由驱动从中间代码现场编译内核，耗时数分钟且未经测试，视为不能运行。不带 CUDA 的 GGML 构建不提供任何设备。faster-qwen3-tts 提供图灵（计算能力 7.5）及更新的显卡：更新的显卡上它是运行 Qwen3-TTS 的唯一路径，图灵显卡上它与 qwentts.cpp 并存，供需要官方权重的用户选择。它只在显卡上运行，装的是 CPU 版 PyTorch 时标为不可用，而不是等到合成时失败。PyTorch 只提供它的构建带有对应架构代码的显卡：CPU 版不提供显卡，CUDA 版缺少某张显卡的架构时也不提供这张显卡，而不是等到合成时才失败。语音和试听配置只能选检测到的设备，检测尚未完成时至少要是这个推理后端的运行框架支持的设备类型。
-
-每条语音明确记录自己的运行环境，不提供自动选择。同一设备一次只保留一个已加载的模型，换模型就要重新加载。只有由用户分配设备，才能避免两条常用语音挤在同一块显卡上反复加载，例如让 Kokoro 留在 CPU，Qwen3-TTS 独占显卡。
-
-### 声音参数
-
-声音参数的字段和可选项都由模型决定。
-
-- **语言**：可选项与模型自身的语言参数一一对应，名称按模型的实际取值翻译。Qwen3-TTS 的 Chinese 显示为「汉语」，Kokoro 的普通话音色显示为「普通话」，两者是不同的取值。某个语言需要的依赖库缺失时，这个取值不可选并注明原因，例如 Kokoro 的美式英语和英式英语需要 spaCy 英语模型。界面不提供自动判断语言。模型和推理后端都支持自动识别多种语言时，可以为它增加「自动」。
-- **内置音色**：来自模型的文件。Kokoro 的可用音色取决于权重包里实际带有的音色文件。
-- **声音描述**：只在模型支持时出现。VoiceDesign 必须填写，支持声音描述的 CustomVoice 可以选填。
-- **参考音**：只在支持克隆的模型中出现，从样本库选择。默认结合样本的逐字稿模仿发音和节奏。选择「仅使用音色」时只提取音色，此时逐字稿可以为空。
-
-### 语音
-
-语音由基本信息、模型与运行环境、声音参数三部分组成。基本信息包括名称和程序分配的稳定 ID。语音保存后即可调用，ID 当场可以复制。
-
-一份配置能否保存，与它此刻能否运行是两个问题。保存只检查配置本身是否有效：模型已就绪，推理后端属于这个模型，设备合法，声音参数是模型接受的取值且类型正确，例如开关只接受真正的布尔值，含糊的字符串 `"false"` 会被拒绝而不是被猜测。此刻能否运行由一个统一的判断给出，依次看模型文件、推理后端的检测结果、设备、语言所需的依赖库、参考音和内置音色文件。「语音」页的不可用原因、客户端语音列表、客户端调用和「试听与生成」都用这一个判断，所以列表里看得到的语音一定能调用，调用失败时给出的原因也和页面上一致。运行环境还在检测时，客户端请求和生成会等检测完成再判断，页面则把语音标为检测中，而不是不可用。
-
-修改语音的模型时，程序只在原模型和新模型之间判定相容性，逐项比较两者的运行环境和声音参数：新模型仍接受的取值原样保留，不再有效的取值改用新模型的默认值，表单直接显示结果，不另行提示。语音的 ID 不变，客户端无需改动。运行环境按它的依赖顺序判定：推理后端仍受支持时，推理后端和设备都保留；推理后端换了，设备随之改用新推理后端的默认设备，优先 CPU。设备是推理后端之下的参数，同一个编号在不同推理后端下含义不同，而优先 CPU 也符合常用语音分设备的建议。例如把一条克隆语音从 Qwen3-TTS 0.6B Base 的 GGUF Q8_0 换到 1.7B Base 的 GGUF Q8_0，推理后端、设备、语言和参考音都会保留。换到 Kokoro 时，推理后端换成 kokoro，设备改为 CPU；语言的取值不同，改用 Kokoro 的默认语言，参考音也不再适用。
-
-同一份参考音要用在多个模型上时，复制语音后修改模型即可。语音引用的样本不能删除，要先让引用它的语音改用其他样本。
-
-## 制作流程
-
-制作顺序遵循依赖关系：先配置不依赖样本的语音，用它生成样本，再用样本配置新的语音，新语音又可以继续生成样本。
-
-- 内置音色和声音描述不依赖样本，可以直接配置成语音。
-- 在「试听与生成」调整试听配置并朗读文字，挑出满意的生成结果保存为样本。样本也可以录制或上传。
-- 克隆语音从样本库选择参考音。
-
-声音描述最能说明这个顺序为何必要。同一段描述每次生成的音色都有差异，直接作为语音调用时音色不稳定。用 VoiceDesign 多次生成，挑一条存为样本，再用 Base 克隆，就得到音色固定的语音。
-
-调声音需要频繁改参数、反复对比，例如一遍遍改写 VoiceDesign 的声音描述。所以「试听与生成」编辑的是试听配置，而不是语音本身。另一种做法是只在这里选语音，改参数时回到语音表单保存后再生成；但每改一次就要改动客户端正在调用的语音，而且改过的参数无从对比。试听配置用的是语音表单中模型与运行环境、声音参数两组，可以从任意语音导入，也可以从自定义开始。名称只在另存为新语音时填写，因为只有成为语音后才需要名字。「试听与生成」不修改已有的语音：客户端正按 ID 调用它们，修改应当在「语音」页明确进行。每条生成结果记下当时的完整配置和种子，可以载回表单，从那一版继续调。
-
-种子决定同一配置下生成的具体音频。默认每次生成取新的随机种子，用户也可以手动填写；载入配置时种子一并带回，用同一配置和种子再生成，得到的是同一段音频。固定种子还能让对比只反映参数的改动，例如只改声音描述而保持其余随机因素不变。每个推理后端都要用上这个种子，包括 Kokoro：它的声码器带随机噪声，不固定种子时同一请求的音频和时长每次略有不同。
-
-生成结果是临时的，保存后才成为样本，未保存的结果在服务重启后清除。这样反复试生成不会填满样本库，样本库里留下的都是用户确认过的音频。保存是一步完成的：结果成为样本的同时离开生成结果，不会因为重试而存成两份。样本用作参考音，时长限于 0.25 至 120 秒；更长的生成结果可以试听，但不能保存为样本，结果卡片上直接说明。
-
-生成结果和由它保存的样本只记录配置，不记录语音：模型、运行环境、声音参数、参考音当时的名称、种子、朗读文本、时长、生成耗时和生成时间。另一种做法是同时记下来源语音和是否改动过；但试听配置常常改到与任何语音都不同，语音之后也可能被修改或删除，来源语音既不可靠，也不是复现所需要的。复现一次生成只需要配置和种子，所以记录的是生成当时的配置快照。配置是完整的，生成的样本因此可以直接另存为新语音。声音参数只记取值，不记某种语言写成的摘要：摘要在显示时按参数和当前界面语言写出，切换语言不会让记录失去含义。参考音按 ID 引用样本，所以另记一份当时的名称，样本之后改名或删除，记录仍能说明用的是哪一份；复现克隆配置时读取的是这份样本当前的逐字稿，改过逐字稿就不再是原来的输入。录制和上传的样本记录创建时间、时长和原始采样率，不填写语言。任何样本都可以写备注，用来记下语言、录制条件或用途等说明。
-
-## 管理界面
-
-导航依次为「语音」「试听与生成」「样本库」「模型」「运行环境」「状态」。前三项按制作流程排列，「模型」和「运行环境」负责准备，「状态」负责维护。首次打开时还没有可用的模型，「语音」页引导用户先到「模型」准备模型。界面文字服务于当前操作，限制和原理写在 README，必要时用问号提示给出简短说明。界面以紫色为主色，提供浅色和深色两套主题；侧栏的主题按钮显示当前设置，在跟随系统、浅色、深色之间依次切换。绿色、琥珀色和红色只用来表示就绪、需要注意和失败。
-
-界面提供中文和英文，默认跟随浏览器的语言。侧栏的语言按钮与主题按钮一样显示当前设置，点击在中文和英文之间切换。界面自己的文字由页面翻译；来自服务的文字，包括模型清单中的参数名、语言名和说明，以及不可用原因和错误信息，由服务按请求所要的语言写出。数据只存键和取值，不存任何一种语言写成的文字，所以切换语言只改变显示，不影响任何功能，也不改变已经记录的内容。另一种做法是由服务只发键、页面翻译一切；但客户端 API 和命令行同样要显示这些文字，只有服务持有它们，同一句话才不会在两处各写一遍。
-
-页面与服务保持连接：下载或检测进行时频繁刷新，以显示进度；平时只低频检查服务是否在线，服务停止或恢复都能在侧栏看到，恢复后重新取得完整状态。
-
-- **语音**：列出全部语音，显示模型、运行环境、声音参数和 ID，不可用时说明原因。每条语音可以试听、编辑、创建副本和删除，ID 旁可以直接复制。试听会跳到「试听与生成」并导入这条语音。语音表单按基本信息、模型与运行环境、声音参数分为三组，模型列表也列出未就绪的模型，但不可选。需要参考音时，可以在表单里试听样本库中的样本；样本库为空时引导用户去「样本库」。
-- **试听与生成**：左栏是试听配置和朗读文本，右栏是生成结果，两栏占满页面高度，各自滚动，顶部对齐。生成结果是逐条堆叠的卡片，每张只有内容的高度，滚动的是承载它们的透明容器。左栏顶部是导入：下拉框列出自定义和已有语音，点「导入」才替换当前配置，选中后不立即生效，以免误触丢掉正在调的参数；导入过语音后，当前配置与下拉框所选语音不一致时标出「已改动」，下拉框选中自定义时不显示。左栏底部是生成和另存为新语音，表单再长也只滚动中间部分，这两处始终可见。朗读文本在用户输入前跟随所选语言，填入这个语言的示例句。每条结果以模型为标题，显示运行环境、当时的声音参数、RTF 和种子，可以播放、载入配置、保存为样本或丢弃；新结果生成后自动播放，正在播放的结果不受新结果打断。
-- **样本库**：列出样本，生成的样本附带生成时的配置。可以按来源和模型筛选，可以播放、修改名称、逐字稿和备注，也可以录制、「上传样本」和删除。每份样本都可以直接用于克隆：程序在「试听与生成」用第一个已就绪、支持克隆的模型填好参考音，试听满意后保存为语音。配置完整的生成样本还可以另存为新语音，名称默认取样本名称。
-- **模型**：按模型族分组列出全部模型，显示格式、量化、体积、就绪状态，以及模型支持的推理后端和它们是否可用。这台机器不能运行的推理后端不列出；模型的推理后端都不能在这台机器上运行时，注明它需要什么，语音表单里也不能选它。可执行的操作随就绪状态变化。单个模型可以在自己的条目上指定文件。已有的本地权重较多时，可以在页面上指定一个目录批量识别，入口旁说明它用于批量识别并使用本地文件。程序列出目录中的文件分别属于哪些模型，用户确认后，这些模型以指定文件的方式就绪。
-- **运行环境**：分推理后端、运行框架、依赖库和设备四块显示检测结果，可以重新检测。只列出这台机器能运行的推理后端及其运行框架和依赖库。设备一栏的每一项都是真实的设备：处理器和每一张显卡；显卡注明计算能力，以及驱动版本和驱动支持的 CUDA 版本，驱动不作为单独的一项。没有检测到显卡时，只在列表下方说明。显卡没有被运行框架用上时，列出这张显卡和换装命令。每一项的安装命令都收在一个可展开的「安装命令」下，默认收起，页面刷新时保持展开状态。推理后端注明所用的运行框架；用到多个 Python 环境时，注明各自在哪个 Python 中运行。依赖库注明服务于哪个推理后端、缺失时影响什么。缺失的组件旁给出安装命令。
-- **状态**：显示 API 地址、每个设备当前加载的模型、最近的错误和日志入口，以及数据目录、模型目录和正在运行的版本号。
-
-## 推理方式
-
-服务层负责校验语音、切分文本和编码音频。推理后端负责把分段文字和声音参数交给模型，并返回音频。Qwen3-TTS 的 Base、CustomVoice、VoiceDesign 的 GGUF 模型共用 qwentts.cpp，safetensors 模型共用 faster-qwen3-tts，各自的声音参数决定可用的字段，同一模型族的两类模型接受相同的声音参数。Kokoro 的两个模型族共用 kokoro 和 misaki 分词流程。
-
-| 模型族 | 推理后端与运行框架 | 原因 |
-| --- | --- | --- |
-| Qwen3-TTS，图灵显卡 | qwentts.cpp，GGML CUDA 版，首选 GGUF Q8_0 | 原生 CUDA 路径比 PyTorch 快得多。原生层处理 FP16 值域裁剪，Q8_0 权重减少显存用量和读取带宽，也不依赖 BF16 |
-| Qwen3-TTS，图灵及更新 | faster-qwen3-tts，PyTorch 加 CUDA Graph，官方 BF16 权重 | 上游为 CUDA 显卡做过 CUDA Graph 适配和测试；Ampere 起原生支持 BF16 |
-| Kokoro | kokoro，PyTorch，使用 misaki 分词 | 能直接配合 v1.0 和 v1.1-zh 的官方音素表与音色文件，保留汉语和英语的官方前处理 |
-
-qwentts.cpp 这条路径是为 RTX 20 系列（图灵架构，计算能力 7.5）做的：8 GB 显存，没有原生 BF16。取舍依据真实生成的速度、显存和语音效果做出。在 RTX 2080 上用 0.6B Base 热运行同一段普通话，PyTorch BF16 的 RTF 约 3.5，加上 CUDA Graph (faster-qwen3-tts) 约 0.73，qwentts.cpp 运行 GGUF Q8_0 约 0.22。图灵显卡上 qwentts.cpp 明显更快，是首选。更新的显卡上 Qwen3-TTS 由 PyTorch 加 CUDA Graph 的推理后端运行，沿用 faster-qwen3-tts 已经为这些显卡做过的适配；qwentts.cpp 只使用为图灵构建的版本，不引入未经适配和测试的多架构构建。Kokoro 在 PyTorch 上运行，CPU 和 CUDA 都可以。初次合成包含冷启动，重复请求尽量重用同一个进程与权重。faster-qwen3-tts 在装载模型时就捕获 CUDA Graph：捕获过程会消耗随机数，留到第一次合成会让同一种子第一次和之后得到不同的音频。服务按设备管理推理工作进程，同一设备串行处理，切换模型时重新加载。装载要从磁盘读几 GB 权重，长文本在慢处理器上合成也要几分钟，所以推理进程超过十分钟没有回复才视为卡死。每个推理后端可以使用独立的 Python 环境，便于分别安装 CUDA 和 PyTorch 依赖。Kokoro 的 ONNX 权重可以作为新的模型接入，由基于 ONNX Runtime 的推理后端运行，前提是与官方音素输入、模型版本和音色文件配套，并通过同文本试听和基准测试。
-
-文本先按自然标点分段，保留句尾标点，并避开数字小数点、网址以及单词中的切分。单词指以空格分词的字母文字写成的词，包括带重音符号的拉丁字母、希腊字母和西里尔字母；汉字和假名不以空格分词，不算在内，否则整句都会被当成一个词。Qwen3-TTS 使用模型自身的 tokenizer。Kokoro 用 Misaki 做字素到音素转换，再检查模型能接受的音素长度，必要时进一步切分；词典和回退都读不出的英文单词直接略过，不让整段合成失败。分词验证以中文多音字、数字、英文名称和中英混读为主，配合同一段文字的试听判断。RTF 统计包含工作进程加载、排队、合成和编码成音频的全部服务端耗时。
-
-Kokoro v1.1-zh 的普通话里夹带英文时，英文部分需要英语的字素到音素转换。装有 spaCy 英语模型时使用 misaki 的英语分词，读得最准；没有时改用 espeak 读出英文，espeak 也没有时略过英文。缺少英语模型时混读仍能进行，所以 spaCy 英语模型只是美式英语和英式英语的必需依赖，对普通话是可选的；misaki 在缺少它时会自行联网下载，程序在调用前先确认模型已经装好，从不触发这种下载。
-
-## API 与存储
-
-插件使用 `GET /v1/models` 查询模型，发送 `POST /v1/audio/speech` 取得音频。请求可以使用语音对应的模型 ID，也可以使用 `tts-1`，由语音决定模型。语音以字符串 ID 或含 `id` 的对象传入。接口支持 0.25 至 4 倍速、MP3、WAV 和裸 PCM。倍速通过对合成后的波形做时间拉伸实现。模型支持声音描述时，使用明确模型 ID 的请求可以临时覆盖 `instructions`。客户端可以用 `GET /v1/audio/voices` 取得语音的名称、ID、语言和模型，用于填充选单。
-
-外部 API 直接返回音频，调用记录和生成结果都不写入样本库。管理页面和客户端 API 各用一个端口：管理端口提供页面文件和管理接口，API 端口只提供客户端接口，两个端口都提供健康检查。分开监听让两者的鉴权、可访问的主机名和暴露范围可以各自规定，客户端地址也不会意外指向管理面。两者默认只监听回环地址；指定一个本机的局域网 IPv4 地址后，两个端口在回环地址之外都监听它。服务常放在 NAS 一类没有桌面的个人服务器上，管理必须能从别的设备进行，只开放客户端 API 不够。错误信息和语言名按请求的 Accept-Language 用中文或英文写出，请求没有指定时使用这台电脑的系统语言。
-
-管理界面需要鉴权，客户端 API 不需要。管理界面能删除文件、改动模型和语音、读取服务器上的路径，回环地址挡不住本机的其他程序，开放到局域网后更是如此；客户端 API 只合成语音，而且 TTS Server 等客户端未必能附带凭据，局域网又由用户自己开放，所以保持无鉴权。局域网上使用不加密的 HTTP，只适合可信的网络。鉴权不增加登录步骤：服务启动时命令行给出的管理地址带有令牌，`--open` 打开的也是这个地址；第一次打开后令牌存入浏览器，地址里不再出现。令牌保存在数据目录，重启后不变，已经打开的页面继续可用；删除它，下次启动时换成新的。没有令牌或令牌不对时，浏览器看到的是一个与管理页面同样样式的说明页：说明要用哪个地址打开、在哪里找到它，令牌不对时还说明它可能已经换过；打开着的管理页面发现令牌失效时，也会转到这一页。管理接口还要求请求来自管理页面本身，即协议、主机和端口都一致，同一台服务器上别的端口的网页同样算外来来源。管理端口只接受本机名和指定的局域网地址作为主机名；API 端口在回环地址上只接受本机名，在局域网上接受任意主机名，客户端常用主机名访问个人服务器。这两条防止网页借浏览器代为操作，或把自己的域名指向服务。浏览器只在本机或 HTTPS 页面上提供剪贴板和麦克风接口：通过局域网访问时复制改用页面内的方式完成，录制样本不可用。
-
-服务启动时先占用端口，再整理数据目录。整理会清除上次留下的生成结果，所以重复启动同一个服务要在占用端口这一步失败，不能动到正在运行的那个服务的数据。
-
-SQLite 管理语音、样本、指定文件的位置和下载记录。样本音频和模型权重作为文件存放，未保存的生成结果作为临时文件存放。删除样本或模型文件时先删文件、后删记录：文件被占用而删不掉时，记录保留，可以再次删除，不会留下没有记录的文件。删除模型文件前，先让加载着这个模型的推理进程退出；模型文件的位置改变或移除时同样如此，显存随之释放，状态页也不再显示它。下载在子进程中进行，结束后的校验或登记无论哪一步出错，任务都以失败结束并说明原因，不会停在下载中；取消后又重新开始的下载，旧任务的结果不会覆盖新任务。日志的大小有上限，不需要用户维护：推理工作进程的日志按大小滚动，只保留最近一份旧日志；下载成功后删除下载日志，失败的保留下来供用户查看，看完可以删除。模型清单为每个模型固定来源与修订版本，下载完成并通过校验后模型才算就绪。指定文件时校验一次，首次推理时再由推理后端装载。应用安装目录只存程序与静态页面，数据都放在数据目录。
+On shutdown, Runner terminates active download processes and closes inference workers. Workers normally stop when their connection closes, with termination available if a process fails to exit. The status view shows the loaded model per device, recent errors, and logs. Worker logs rotate by size, successful download logs are removed, and failed download logs are retained for inspection and can be deleted.

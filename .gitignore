@@ -19,8 +19,7 @@ venv/
 build/
 dist/
 
-# Local tool settings: launch configs and permissions hold machine-specific paths
-.claude/
+# Local editor settings
 .vscode/
 .idea/
 
@@ -37,3 +36,39 @@ dist/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Dev
+.human/
+.context/
+
+.aider*
+.agents/
+.claude/
+.cline/
+.codex/
+.continue/
+.cursor/
+.gemini/
+.opencode/
+.roo/
+.windsurf/
+
+AGENTS.md
+AGENTS.override.md
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+.clinerules
+.cursorrules
+.roorules
+.roomodes
+.windsurfrules
+.mcp.json
+opencode.json
+opencode.jsonc
+
+/.github/copilot-instructions.md
+/.github/instructions/
+/.github/agents/
+/.github/prompts/
+/.github/skills/

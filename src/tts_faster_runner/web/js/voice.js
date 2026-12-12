@@ -172,13 +172,17 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
     const options = devices.map(device => ({value: device.id, label: deviceLabel(device)}));
     if (config.runtime.device && !devices.some(device => device.id === config.runtime.device)) {
       const device = deviceName(config.runtime.device);
-      options.push({value: config.runtime.device, label: backend?.state === 'ready' ? t('voice.deviceMissing', {device}) : device});
+      const unavailable = ['ready', 'unsupported', 'unavailable'].includes(backend?.state);
+      const label = !device ? t('voice.deviceMissing') :
+        unavailable && state.hardware.state === 'ready' ? t('voice.deviceUnavailable', {device}) : device;
+      options.push({value: config.runtime.device, label, disabled: true});
     }
     if (!config.runtime.device) config.runtime.device = (devices.find(device => device.id === 'cpu') ?? devices[0])?.id ?? '';
+    const placeholder = backend?.state === 'checking' ? backendState('checking') : t('voice.noDevices');
     part('runtime').innerHTML = String(html`
       ${select('backend', t('voice.backend'), model.backends.filter(id => offered(id) || id === config.runtime.backend)
         .map(id => ({value: id, label: backendLabel(id)})), config.runtime.backend)}
-      ${select('device', t('voice.device'), options.length ? options : [{value: '', label: t('voice.noDevices'), disabled: true}],
+      ${select('device', t('voice.device'), options.length ? options : [{value: '', label: placeholder, disabled: true}],
         config.runtime.device, {required: true})}`);
     const hint = backend?.state === 'checking' ? html`${t('voice.checkingRuntime')}` :
       backend?.state === 'unsupported' ? html`${t('voice.backendUnsupported', {label: backend.label, message: backend.message})}` :

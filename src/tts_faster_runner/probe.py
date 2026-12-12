@@ -35,18 +35,20 @@ def _run(command):
 def nvidia_gpus():
     """The NVIDIA graphics cards with their compute capability, which decides the builds that run on them.
     A driver too old to report it is asked again without it; its cards then have no capability."""
-    for fields in ("index,uuid,name,memory.total,driver_version,compute_cap", "index,uuid,name,memory.total,driver_version"):
+    for fields in ("uuid,name,memory.total,driver_version,compute_cap", "uuid,name,memory.total,driver_version"):
         gpus = []
         for line in _run(["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"]).splitlines():
             parts = [part.strip() for part in line.split(",")]
-            if len(parts) == fields.count(",") + 1 and parts[0].isdigit():
-                index, identity, name, memory, driver, *capability = parts
-                gpus.append({"id": gpu_id(identity), "index": int(index), "name": name,
+            if len(parts) == fields.count(",") + 1:
+                identity, name, memory, driver, *capability = parts
+                gpus.append({"id": gpu_id(identity), "name": name,
                              "memory": round(int(memory) / 1024) if memory.isdigit() else None, "driver": driver,
                              "capability": capability[0] if capability and re.fullmatch(r"\d+\.\d+", capability[0])
                              else None})
         if gpus:
-            return gpus
+            # Number the complete inventory before any backend filters or reorders it.
+            gpus.sort(key=lambda gpu: (gpu["name"].casefold(), gpu["id"]))
+            return [gpu | {"index": index} for index, gpu in enumerate(gpus)]
     return []
 
 

@@ -62,6 +62,23 @@ def card_label(gpu):
     return {key: gpu[key] for key in ("id", "name", "index")}
 
 
+def device_problem(device_id, backend, hardware):
+    """Only a completed inventory can establish that a saved physical device is missing."""
+    if hardware["state"] == "checking":
+        return None
+    label = "CPU"
+    if device_id != "cpu":
+        if hardware["state"] == "error":
+            return hardware["message"]
+        gpu = next((card for card in hardware["gpus"] if card["id"] == device_id), None)
+        if not gpu:
+            return Text("problem.deviceMissing")
+        label = f"{gpu['name']} (GPU {gpu['index']})"
+    if backend["state"] == "ready" and not any(device["id"] == device_id for device in backend["devices"]):
+        return Text("problem.deviceUnavailable", backend=backend["label"], device=label)
+    return None
+
+
 def framework_advice(key, found, gpus, command):
     """Install commands for a backend's framework, and the cards it could reach but does not, with the reason
     when no command can help. Only PyTorch is installed on its own: each of its builds that runs the backend here
@@ -117,6 +134,7 @@ def environment_view(key, report, python, hardware):
             devices.append(device)
         elif device["id"] in usable:
             devices.append(card_label(usable[device["id"]]) | {"target": device["target"]})
+    devices.sort(key=lambda device: device.get("index", -1))
     install, unusable, unusable_reason = ([], [], "") if impossible else framework_advice(key, found, gpus, command)
     items = report.get("libraries") or [{} for _ in spec.libraries]
     libraries = [{"id": library.id, "label": library.label, "state": item.get("state", "missing"),
@@ -590,7 +608,7 @@ class Runner:
             result[param.key] = value
         return result
 
-    def _config(self, data, db, states, backends):
+    def _config(self, data, db, states, backends, hardware):
         """Check that a configuration is valid, saved as a voice or not: a ready model, one of its backends, a device
         that backend can drive, and params the model accepts. Once detection has reported a backend, only the
         devices it found are valid; while it is unknown, the device must at least suit the backend's framework.
@@ -604,12 +622,13 @@ class Runner:
         if runtime["backend"] not in model.backends:
             raise RunnerError(Text("error.backendUnsupported"))
         backend = backends[runtime["backend"]]
-        detected = {device["id"] for device in backend["devices"]} if backend["state"] == "ready" else None
+        if not valid_device(runtime["backend"], runtime["device"]):
+            raise RunnerError(Text("error.deviceInvalid"))
+        problem = device_problem(runtime["device"], backend, hardware)
+        if problem:
+            raise RunnerError(problem)
         if backend["state"] == "unsupported":
             raise RunnerError(Text("error.backendUnsupportedHere", backend=backend["label"]))
-        if not valid_device(runtime["backend"], runtime["device"]) or (
-                detected is not None and runtime["device"] not in detected):
-            raise RunnerError(Text("error.deviceInvalid"))
         return model, paths, runtime, self._check_params(model, paths, data["params"], db)
 
     def _context(self, db, model_id=None):
@@ -617,9 +636,10 @@ class Runner:
         states = self._model_states(db, model_id)
         with self.lock:
             backends = {key: dict(value) for key, value in self.backends.items()}
-        return states, backends
+            hardware = dict(self.hardware)
+        return states, backends, hardware
 
-    def _problem(self, config, states, backends):
+    def _problem(self, config, states, backends, hardware):
         """Why a configuration cannot run now, or None. The voices page, the client voice list, client calls and
         generations all decide with this one judgment."""
         model = MODELS.get(config["model_id"])
@@ -632,16 +652,15 @@ class Runner:
         if runtime["backend"] not in model.backends:
             return Text("problem.backendUnsupported", backend=runtime["backend"])
         backend = backends[runtime["backend"]]
+        problem = device_problem(runtime["device"], backend, hardware)
+        if problem:
+            return problem
         if backend["state"] == "checking":
             return Text("problem.checking")
         if backend["state"] == "unsupported":
             return Text("problem.backendUnsupportedHere", backend=backend["label"])
         if backend["state"] != "ready":
             return Text("problem.backendUnavailable", backend=backend["label"])
-        if runtime["device"] not in {device["id"] for device in backend["devices"]}:
-            gpu = next((g for g in self.hardware.get("gpus", []) if g["id"] == runtime["device"]), None)
-            label = f"GPU {gpu['index']}" if gpu else ("CPU" if runtime["device"] == "cpu" else "GPU")
-            return Text("problem.deviceUnavailable", backend=backend["label"], device=label)
         params = config["params"]
         language = model.param("language")
         library = backend["unavailable_languages"].get(params.get("language")) if language else None
@@ -828,8 +847,8 @@ class Runner:
         with self.db.connect() as db:
             voice = self._voice_view(self.db.get("voices", voice_id, db))
             self._detected(voice["runtime"]["backend"])
-            states, backends = self._context(db, voice["model_id"])
-            problem = self._problem(voice, states, backends)
+            states, backends, hardware = self._context(db, voice["model_id"])
+            problem = self._problem(voice, states, backends, hardware)
             if problem:
                 raise RunnerError(Text("error.voiceUnavailable", reason=problem), "voice_unavailable", 409)
             model = MODELS[voice["model_id"]]
@@ -888,16 +907,15 @@ class Runner:
 
     def state(self):
         with self.db.connect() as db:
-            states, backends = self._context(db)
+            states, backends, hardware = self._context(db)
             voices = [self._voice_view(row) for row in self.db.list("voices", db)]
             samples = self.db.list("samples", db)
         speakers = {model.id: model.speakers(states[model.id]["paths"] if states[model.id]["state"] in READY else None)
                     for model in MODELS.values()}
         with self.lock:
-            hardware = dict(self.hardware)
             generations = list(reversed(self.generations.values()))
             errors = list(self.errors)
-        problems = [self._problem(voice, states, backends) for voice in voices]
+        problems = [self._problem(voice, states, backends, hardware) for voice in voices]
         return {
             "models": [model.view() | {"status": states[model.id], "speakers": speakers[model.id]}
                        for model in MODELS.values()],

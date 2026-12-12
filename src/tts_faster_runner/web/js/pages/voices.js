@@ -14,7 +14,8 @@ function voiceItem(voice) {
     // Until detection finishes, whether a voice can run is not known yet; that is not a fault.
     badges: voice.checking ? badge(t('backendState.checking'), 'warn') : voice.problem && badge(t('voices.unavailable'), 'bad'),
     meta: [
-      facts([model?.name ?? voice.model_id, runtimeLabel(voice.runtime)]),
+      // A missing device is already explained by the voice's problem below.
+      facts([model?.name ?? voice.model_id, runtimeLabel(voice.runtime, '')]),
       model && paramsSummary(model, voice.params),
       voice.problem && !voice.checking && html`<span class="text-bad">${voice.problem}</span>`,
       html`<span class="id-line"><code>${id}</code>${copyButton(id, t('common.copyId'))}</span>`,

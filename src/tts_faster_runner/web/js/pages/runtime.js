@@ -16,14 +16,15 @@ function languageName(backendId, value) {
 }
 
 const stateBadge = value => badge(backendState(value), tone(value));
+const deviceOrder = (a, b) => (a.index ?? -1) - (b.index ?? -1);
 
 // Add another backend's view of the same framework: the devices and cards it names, and its install commands.
 function merge(framework, other) {
   const union = (one, two, key) => [...new Map([...(one ?? []), ...(two ?? [])].map(item => [item[key], item])).values()];
-  framework.devices = union(framework.devices, other.devices, 'id').sort((one, two) => (two.id === 'cpu') - (one.id === 'cpu'));
+  framework.devices = union(framework.devices, other.devices, 'id').sort(deviceOrder);
   framework.install = union(framework.install, other.install, 'command');
   const reached = new Set(framework.devices.map(device => device.id));
-  framework.unusable = union(framework.unusable, other.unusable, 'id').filter(card => !reached.has(card.id));
+  framework.unusable = union(framework.unusable, other.unusable, 'id').filter(card => !reached.has(card.id)).sort(deviceOrder);
   framework.unusable_reason ||= other.unusable_reason;
 }
 const libraryBadge = value => badge(libraryState(value), tone(value));

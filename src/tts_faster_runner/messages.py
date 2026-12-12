@@ -145,6 +145,7 @@ PAIRS = {
     "problem.checking": ("正在检测运行环境", "Checking the runtime environment"),
     "problem.backendUnavailable": ("{backend} 不可用", "{backend} is unavailable"),
     "problem.backendUnsupportedHere": ("这台电脑不能运行 {backend}", "This computer cannot run {backend}"),
+    "problem.deviceMissing": ("找不到设备", "Device not found"),
     "problem.deviceUnavailable": ("{backend} 无法使用 {device}", "{backend} cannot use {device}"),
     "problem.languageNeeds": ("{language}需要 {library}", "{language} requires {library}"),
     "problem.sampleMissing": ("参考音文件缺失", "The reference audio file is missing"),

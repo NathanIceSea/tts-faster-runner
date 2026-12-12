@@ -3,7 +3,7 @@
 // (自定义), and becomes a voice only through 另存为新语音, which asks for the name. Saved voices are not changed here.
 
 import {t} from '../i18n.js';
-import {api, byId, generationURL, html, modelOf, refresh, rerender, runtimeLabel, seconds, state, time,
+import {api, byId, generationURL, html, modelOf, physicalDevice, refresh, rerender, runtimeLabel, seconds, state, time,
   usable, voiceOf} from '../lib.js';
 import {read, write} from '../store.js';
 import {badge, button, emptyCard, facts, icon, input, item, link, notice, openDialog, pageHead, pairs, quote,
@@ -27,6 +27,7 @@ try {
 const keep = () => write(STORE, JSON.stringify(studio));
 const settings = config => ({model_id: config.model_id, runtime: {...config.runtime}, params: {...config.params}});
 
+let restoringDevice = Boolean(studio.config?.runtime?.device);
 let root = null;
 let editor = null;
 let editorBasis = '';
@@ -38,6 +39,7 @@ let autoplay = '';
 
 // Replace the configuration being tuned. Pages call this before opening the studio.
 export function useConfig(config, source = '') {
+  restoringDevice = false;
   studio.config = settings(config);
   studio.source = source;
   failure = '';
@@ -47,14 +49,28 @@ export function useConfig(config, source = '') {
 
 // What the editor's choices depend on; when it changes, the editor redraws.
 const basis = () => JSON.stringify([
+  state.hardware.state, state.hardware.gpus,
   Object.entries(state.backends).map(([id, backend]) => [id, backend.state, backend.devices,
     backend.unavailable_languages]),
   state.models.map(model => [model.id, model.status.state, model.speakers.length]),
   state.samples.map(sample => [sample.id, sample.name, Boolean(sample.transcript)]),
 ]);
 
+// Only the browser's draft can drop a stale choice. Explicit imports keep the original binding.
+function restoreDevice(runtime) {
+  if (state.hardware.state !== 'ready') return;
+  const backend = state.backends[runtime.backend];
+  const missing = !physicalDevice(runtime.device);
+  if (!missing && ['checking', 'error'].includes(backend?.state)) return;
+  if (missing || (backend?.state === 'ready' && !byId(backend.devices, runtime.device))) runtime.device = '';
+  restoringDevice = false;
+}
+
 function ensureConfig() {
-  if (modelOf(studio.config?.model_id)) return;
+  if (modelOf(studio.config?.model_id)) {
+    if (restoringDevice) restoreDevice(studio.config.runtime);
+    return;
+  }
   const voice = state.voices.find(entry => !entry.problem || entry.checking);
   if (voice) useConfig(configOf(voice), voice.id);
   else {

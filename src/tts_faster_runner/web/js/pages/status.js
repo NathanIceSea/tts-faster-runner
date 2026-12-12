@@ -12,7 +12,7 @@ function render(root) {
   const loaded = Object.entries(state.loaded).map(([device, entry]) => {
     const backend = state.backends[entry.backend];
     return item({title: modelOf(entry.model_id)?.name ?? entry.model_id,
-      meta: [facts([backend?.label ?? entry.backend, deviceName(device)])]});
+      meta: [facts([backend?.label ?? entry.backend, deviceName(device) ?? t('voice.deviceMissing')])]});
   });
 
   const logs = state.logs.map(log => item({

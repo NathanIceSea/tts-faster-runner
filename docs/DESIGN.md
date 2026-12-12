@@ -53,7 +53,9 @@ A model family groups related entries on the Models page. The individual model d
 
 A voice explicitly selects a backend that can load its model and a device that backend can drive. This gives the author control over where a voice runs and allows frequently used voices to be placed on different devices when that avoids repeated loads.
 
-A saved GPU choice refers to a physical card by its UUID. The interface identifies that card by name and host index, such as NVIDIA GeForce RTX 2080 (GPU 0). A backend can see a subset of the cards in a different order, so Runner matches the identities reported by the host and the backend and resolves the execution ordinal separately for each backend. A device that cannot be matched remains unavailable.
+A saved GPU choice refers to a physical card by its UUID. Runner sorts all detected cards by model name, breaks ties by UUID, and numbers them from zero before filtering them by backend. The interface shows the same name and number everywhere, such as NVIDIA GeForce RTX 2080 (GPU 0). Adding or removing a card can change these numbers without changing which card a voice selects.
+
+Each backend can see a different subset of cards in a different order. Runner matches the physical UUIDs to that backend's local execution ordinals. A saved voice retains its binding when a card disappears. The editor distinguishes a missing device from a detected device that the selected backend cannot use.
 
 The backend uses a framework such as GGML or PyTorch and may depend on additional libraries or language resources. The Runtime page exposes these layers for diagnosis. A voice stores the backend and device, while the Python environment that supplies their dependencies is configured for the deployment.
 
@@ -122,6 +124,8 @@ The device selection is resolved in the context of its backend. When the backend
 #### Editing, Importing, and Saving as a New Voice
 
 Studio holds a draft that can start from custom settings or from a saved voice. The author chooses an import source and applies the import explicitly, which lets them browse saved voices while preserving their current draft. After an import, Studio can show that the draft differs from the selected saved configuration.
+
+When restoring a draft from browser storage, Studio drops a stale device choice and applies the usual device default once detection confirms the mismatch. The other settings, input text, and seed stay intact. Pending or failed checks leave the choice in place. Explicitly importing a configuration preserves its binding so the author can inspect and change it.
 
 Studio shares the voice editor for model, runtime, and parameter selection. Saving as a new voice asks for a name and registers a new ID. Updates to a voice that clients already call are made in the Voices page, where the author explicitly edits that saved configuration.
 

@@ -103,17 +103,17 @@ export const libraryState = value => t('libraryState.' + value);
 export const tone = value => ({ready: 'ok', unavailable: 'bad', missing: 'bad', unsupported: 'bad', incompatible: 'bad', failed: 'bad', error: 'bad'})[value] ?? 'warn';
 
 export const deviceLabel = device => device.id === 'cpu' ? device.name : device.name + ' (GPU ' + device.index + ')';
+export const physicalDevice = id => id === 'cpu' ? {id, name: 'CPU'} : byId(state.hardware.gpus ?? [], id);
 
 export function deviceName(id) {
-  if (id === 'cpu') return 'CPU';
-  const card = state.hardware.gpus?.find(gpu => gpu.id === id);
-  return card ? deviceLabel(card) : 'GPU';
+  const device = physicalDevice(id);
+  if (device) return deviceLabel(device);
+  return state.hardware.state === 'ready' ? null : backendState(state.hardware.state);
 }
 
-// The device as its backend reports it, falling back to the stored id.
-export function runtimeLabel(runtime) {
+export function runtimeLabel(runtime, missing = t('voice.deviceMissing')) {
   const backend = state.backends[runtime.backend];
-  return [backend?.label ?? runtime.backend, deviceName(runtime.device)].join(' · ');
+  return [backend?.label ?? runtime.backend, deviceName(runtime.device) ?? missing].filter(Boolean).join(' · ');
 }
 
 // Formatting

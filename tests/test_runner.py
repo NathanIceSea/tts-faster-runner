@@ -64,7 +64,7 @@ def probe(backend):
             "libraries": [{"state": "ready"} for _ in BACKENDS[backend].libraries]}
 
 
-TURING = {"id": GPU0, "index": 0, "name": "GPU", "memory": 8, "driver": "1", "capability": "7.5", "cuda": "13.5"}
+TURING = {"id": GPU0, "index": 0, "name": "RTX 2080", "memory": 8, "driver": "1", "capability": "7.5", "cuda": "13.5"}
 
 
 def hardware(*gpus):
@@ -253,12 +253,33 @@ def test_unavailable_voices_are_hidden_from_clients(server, tmp_path):
     assert ok(client.get("/admin/api/state"))["voices"][0]["problem"] == "英语需要 spaCy 英语模型"
     runner.backends["qwentts"] = ready | {"devices": []}
     state = ok(client.get("/admin/api/state"))
-    assert state["voices"][0]["problem"] == "qwentts.cpp 无法使用 GPU 0"
+    assert state["voices"][0]["problem"] == "qwentts.cpp 无法使用 RTX 2080 (GPU 0)"
     assert ok(client.public.get("/v1/audio/voices"))["data"] == []
     for spec in MODELS[PRESET_Q8].files:
         (tmp_path / "weights" / spec.path).unlink()
     assert ok(client.get("/admin/api/state"))["voices"][0]["problem"] == "模型文件失效"
     assert client.public.post("/v1/audio/speech", json={"model": "tts-1", "input": "你好", "voice": voice["id"]}).status_code == 409
+
+
+def test_removed_card_is_distinct_from_an_unusable_card_and_keeps_its_binding(server, tmp_path):
+    client, runner, _ = server
+    register(client, tmp_path, PRESET_Q8)
+    config = {"name": "内置", "model_id": PRESET_Q8, "runtime": CUDA,
+              "params": {"language": "English", "speaker": "ryan"}}
+    voice = ok(client.post("/admin/api/voices", json=config))
+    # A different physical card now occupies GPU 0. The old binding must not follow the number.
+    runner.check_hardware = lambda: hardware(TURING | {"id": GPU1})
+    runner.detect(wait=True)
+    for language, reason in (("zh", "找不到设备"), ("en", "Device not found")):
+        state = ok(client.get("/admin/api/state", headers={"Accept-Language": language}))
+        assert state["voices"][0]["problem"] == reason
+        assert state["voices"][0]["runtime"] == CUDA
+    assert ok(client.public.get("/v1/audio/voices"))["data"] == []
+    refused = client.put("/admin/api/voices/" + voice["id"], json=config)
+    assert refused.status_code == 400 and refused.json()["error"]["message"] == "找不到设备"
+    runner.check_hardware = hardware
+    runner.detect(wait=True)
+    assert ok(client.get("/admin/api/state"))["voices"][0]["problem"] is None
 
 
 def test_environment_is_reported_layer_by_layer(server, monkeypatch):
@@ -272,7 +293,7 @@ def test_environment_is_reported_layer_by_layer(server, monkeypatch):
         "libraries": libraries}, "unused", hardware())
     assert view["framework"]["label"] == "PyTorch" and view["devices"] == [{"id": "cpu", "name": "CPU"}]
     # The CPU build cannot reach the card: switching to the CUDA build the driver supports is offered.
-    assert view["framework"]["unusable"] == [{"id": GPU0, "index": 0, "name": "GPU"}] and view["framework"]["unusable_reason"] == ""
+    assert view["framework"]["unusable"] == [{"id": GPU0, "index": 0, "name": "RTX 2080"}] and view["framework"]["unusable_reason"] == ""
     assert [option["command"] for option in view["framework"]["install"]] == [
         "& 'C:/py/python.exe' -m pip uninstall -y torch; "
         "& 'C:/py/python.exe' -m pip install torch --index-url https://download.pytorch.org/whl/cu134"]
@@ -392,8 +413,8 @@ def test_messages_follow_the_request_language_and_data_does_not(server, tmp_path
     runner.backends["qwentts"] = runner.backends["qwentts"] | {"devices": []}
     english = {"Accept-Language": "en-US,en;q=0.9"}
     state = {language: ok(client.get("/admin/api/state", headers={"Accept-Language": language})) for language in ("zh", "en")}
-    assert state["zh"]["voices"][0]["problem"] == "qwentts.cpp 无法使用 GPU 0"
-    assert state["en"]["voices"][0]["problem"] == "qwentts.cpp cannot use GPU 0"
+    assert state["zh"]["voices"][0]["problem"] == "qwentts.cpp 无法使用 RTX 2080 (GPU 0)"
+    assert state["en"]["voices"][0]["problem"] == "qwentts.cpp cannot use RTX 2080 (GPU 0)"
     assert state["zh"]["voices"][0]["params"] == state["en"]["voices"][0]["params"] == voice["params"]
     model = {language: next(m for m in state[language]["models"] if m["id"] == PRESET_Q8) for language in state}
     assert [p["label"] for p in model["zh"]["params"]] == ["语言", "内置音色"]
@@ -401,7 +422,7 @@ def test_messages_follow_the_request_language_and_data_does_not(server, tmp_path
     assert model["en"]["params"][0]["options"][0] == {"value": "Chinese", "label": "Chinese"}
     refused = client.public.post("/v1/audio/speech", headers=english, json={"model": "tts-1", "input": "Hi", "voice": voice["id"]})
     assert refused.status_code == 409 and refused.json()["error"]["message"] == (
-        "This voice is unavailable: qwentts.cpp cannot use GPU 0")
+        "This voice is unavailable: qwentts.cpp cannot use RTX 2080 (GPU 0)")
     wrong = client.post("/admin/api/voices", headers=english, json={"name": "x", "model_id": "nothing", "runtime": CUDA,
                                                                      "params": {}})
     assert wrong.json()["error"]["message"] == "Model not found."
@@ -614,9 +635,10 @@ def test_the_machine_decides_which_backends_are_offered(tmp_path):
             else:
                 assert backends["qwentts"]["state"] == "unsupported" and "qwentts" not in checked
                 assert backends["qwentts"]["message"] == Text("backend.qwentts.requires")
-                assert runner._problem({"model_id": DESIGN_Q8, "runtime": CUDA, "params": {}},
-                                       {DESIGN_Q8: {"state": "downloaded"}}, backends) == \
-                    Text("problem.backendUnsupportedHere", backend="qwentts.cpp")
+                config = {"model_id": DESIGN_Q8, "runtime": {"backend": "qwentts", "device": GPU1}, "params": {}}
+                reason = runner._problem(config, {DESIGN_Q8: {"state": "downloaded"}}, backends, runner.hardware)
+                assert reason == (Text("problem.backendUnsupportedHere", backend="qwentts.cpp") if gpus
+                                  else Text("problem.deviceMissing"))
         finally:
             runner.close()
 
@@ -636,7 +658,7 @@ def test_pytorch_is_offered_in_both_builds_where_both_run():
     # Reinstalling a CUDA build cannot fix a hidden card. A CPU-only build can be switched.
     cuda_build = {"state": "ready", "build": "CUDA 12.6", "devices": [{"id": "cpu", "name": "CPU"}]}
     install, unusable, help_text = service.framework_advice("kokoro", cuda_build, [TURING | {"cuda": "12.9"}], "& 'py' -m ")
-    assert unusable == [{"id": GPU0, "index": 0, "name": "GPU"}] and help_text == ""
+    assert unusable == [{"id": GPU0, "index": 0, "name": "RTX 2080"}] and help_text == ""
     assert install == []
     install, unusable, help_text = service.framework_advice("kokoro", cuda_build, [TURING | {"cuda": "12.4"}], "& 'py' -m ")
     assert install == [] and help_text == Text("framework.pytorch.driverTooOld")
@@ -648,16 +670,33 @@ def test_pytorch_is_offered_in_both_builds_where_both_run():
 
 def test_cards_are_read_with_their_compute_capability(monkeypatch):
     answers = {
-        "index,uuid,name,memory.total,driver_version,compute_cap": f"0, {GPU0}, NVIDIA GeForce RTX 2080, 8192, 621.24, 7.5\n",
-        "index,uuid,name,memory.total,driver_version": f"0, {GPU0}, Old Card, 4096, 470.00\n",
+        "uuid,name,memory.total,driver_version,compute_cap": f"{GPU0}, NVIDIA GeForce RTX 2080, 8192, 621.24, 7.5\n",
+        "uuid,name,memory.total,driver_version": f"{GPU0}, Old Card, 4096, 470.00\n",
     }
     monkeypatch.setattr(probes, "_run", lambda command: answers.get(command[1].split("=", 1)[1], ""))
     assert probes.nvidia_gpus() == [{"id": GPU0, "index": 0, "name": "NVIDIA GeForce RTX 2080", "memory": 8,
                                      "driver": "621.24", "capability": "7.5"}]
     # A driver that cannot report the capability is asked without it.
-    answers["index,uuid,name,memory.total,driver_version,compute_cap"] = "Field \"compute_cap\" is not a valid field\n"
+    answers["uuid,name,memory.total,driver_version,compute_cap"] = "Field \"compute_cap\" is not a valid field\n"
     assert probes.nvidia_gpus() == [{"id": GPU0, "index": 0, "name": "Old Card", "memory": 4, "driver": "470.00",
                                      "capability": None}]
+
+
+def test_gpu_labels_follow_name_then_uuid_independently_of_driver_and_backend_order(monkeypatch):
+    other = "GPU-22222222-aaaa-bbbb-cccc-222222222222"
+    rows = [f"{GPU0}, RTX 4090, 24576, 621.24, 8.9", f"{other}, RTX 2080, 8192, 621.24, 7.5",
+            f"{GPU1}, RTX 2080, 8192, 621.24, 7.5"]
+    monkeypatch.setattr(probes, "_run", lambda command: "\n".join(rows))
+    cards = probes.nvidia_gpus()
+    rows.reverse()
+    assert probes.nvidia_gpus() == cards
+    assert [(card["id"], card["index"]) for card in cards] == [(GPU1, 0), (other, 1), (GPU0, 2)]
+    report = probe("kokoro")
+    report["framework"]["devices"] = [{"id": GPU0, "target": "cuda:0"}, {"id": "cpu", "name": "CPU"},
+                                      {"id": other, "target": "cuda:1"}]
+    view = service.environment_view("kokoro", report, "python", hardware(*cards))
+    assert [device["id"] for device in view["devices"]] == ["cpu", other, GPU0]
+    assert [(d["index"], d["target"]) for d in view["devices"][1:]] == [(1, "cuda:1"), (2, "cuda:0")]
 
 
 def test_pytorch_only_offers_cards_that_execute_a_kernel(monkeypatch):

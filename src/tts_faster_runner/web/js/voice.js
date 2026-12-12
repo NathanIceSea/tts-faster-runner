@@ -3,7 +3,7 @@
 // The editor here is the one form for both.
 
 import {t} from './i18n.js';
-import {api, backendState, deviceLabel, html, isReady, join, modelOf, offered, sampleOf, sampleURL, seconds,
+import {api, backendState, deviceLabel, deviceName, html, isReady, join, modelOf, offered, sampleOf, sampleURL, seconds,
   sourceLabel, state, usable} from './lib.js';
 import {checkbox, copyButton, facts, fieldset, help, input, link, notice, openDialog, quote, select,
   textarea} from './ui.js';
@@ -121,7 +121,8 @@ function resolveParams(model, params, backendId) {
         options.find(option => !option.disabled)?.value ?? '';
     } else if (param.kind === 'speaker') {
       const speakers = speakersFor(model, result.language);
-      result[param.key] = speakers.some(speaker => speaker.value === value) ? value : speakers[0]?.value ?? '';
+      result[param.key] = (!isReady(model) && value) || speakers.some(speaker => speaker.value === value)
+        ? value : speakers[0]?.value ?? '';
     } else if (param.kind === 'text') {
       result[param.key] = typeof value === 'string' ? value : '';
     } else if (param.kind === 'flag') {
@@ -170,8 +171,8 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
     const devices = backend?.state === 'ready' ? backend.devices : [];
     const options = devices.map(device => ({value: device.id, label: deviceLabel(device)}));
     if (config.runtime.device && !devices.some(device => device.id === config.runtime.device)) {
-      options.push({value: config.runtime.device,
-        label: backend?.state === 'ready' ? t('voice.deviceMissing', {device: config.runtime.device}) : config.runtime.device});
+      const device = deviceName(config.runtime.device);
+      options.push({value: config.runtime.device, label: backend?.state === 'ready' ? t('voice.deviceMissing', {device}) : device});
     }
     if (!config.runtime.device) config.runtime.device = (devices.find(device => device.id === 'cpu') ?? devices[0])?.id ?? '';
     part('runtime').innerHTML = String(html`
@@ -181,7 +182,7 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
         config.runtime.device, {required: true})}`);
     const hint = backend?.state === 'checking' ? html`${t('voice.checkingRuntime')}` :
       backend?.state === 'unsupported' ? html`${t('voice.backendUnsupported', {label: backend.label, message: backend.message})}` :
-      backend?.state === 'unavailable' ?
+      ['unavailable', 'error'].includes(backend?.state) ?
       html`${t('voice.backendUnavailable', {label: backend.label, message: backend.message})}${link(t('voice.runtimeLink'), 'runtime')}` : '';
     part('runtime-hint').innerHTML = String(hint);
     part('runtime-hint').hidden = !hint;
@@ -195,6 +196,7 @@ export function voiceEditor(container, config, {voiceId = '', basics = true, onC
     }
     if (param.kind === 'speaker') {
       const speakers = speakersFor(model, config.params.language);
+      if (!isReady(model) && value && !speakers.length) speakers.push({value, label: value});
       return select(param.key, label, speakers.length ? speakers : [{value: '', label: t('voice.noSpeakers'), disabled: true}],
         value, {required: true});
     }

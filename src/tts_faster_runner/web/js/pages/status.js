@@ -1,7 +1,7 @@
 // 状态: how to reach the service, what is loaded, recent errors, logs, where data lives and the version running.
 
 import {t} from '../i18n.js';
-import {api, deviceLabel, html, modelOf, size, state, time} from '../lib.js';
+import {api, deviceName, html, modelOf, size, state, time} from '../lib.js';
 import {button, confirmDelete, copyButton, facts, item, list, openDialog, pageHead, section} from '../ui.js';
 
 function render(root) {
@@ -11,9 +11,8 @@ function render(root) {
   // Same names as the runtime page: the model, then its backend and the device as that backend reports it.
   const loaded = Object.entries(state.loaded).map(([device, entry]) => {
     const backend = state.backends[entry.backend];
-    const found = backend?.devices.find(item => item.id === device);
     return item({title: modelOf(entry.model_id)?.name ?? entry.model_id,
-      meta: [facts([backend?.label ?? entry.backend, found ? deviceLabel(found) : device])]});
+      meta: [facts([backend?.label ?? entry.backend, deviceName(device)])]});
   });
 
   const logs = state.logs.map(log => item({

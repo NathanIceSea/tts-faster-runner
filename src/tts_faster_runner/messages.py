@@ -108,7 +108,8 @@ PAIRS = {
     "error.downloadUsesLocation": ("这个模型正在使用指定文件。移除路径后才能下载。",
                                    "This model uses local files. Remove the path before downloading."),
     "error.noDownload": ("这个模型没有已下载的文件。", "This model has no downloaded files."),
-    "error.absolutePath": ("请填写完整路径，例如 {path}。", "Enter a full path, such as {path}."),
+    "error.absolutePath": ("请填写完整路径。", "Enter an absolute path."),
+    "error.outsideModels": ("无法删除模型目录以外的文件。", "Cannot delete files outside the managed models directory."),
     "error.pathNotFound": ("找不到这个路径。", "Path not found."),
     "error.folderNotFound": ("找不到这个目录。", "Folder not found."),
     "error.noModelFiles": ("这里没有这个模型可用的文件。{problems}", "No usable files for this model here. {problems}"),
@@ -196,8 +197,10 @@ PAIRS = {
     "download.unfinished": ("下载结束后无法登记：{detail}", "The download ended but could not be recorded: {detail}"),
 
     # Runtime detection
-    "probe.cannotRun": ("无法运行检测：{detail}", "Could not run the check: {detail}"),
-    "probe.noResult": ("检测没有返回结果", "The check returned no result"),
+    "probe.error": ("{source} 检测出错，详情见 detection.log", "{source} check failed. See detection.log for details"),
+    "probe.hardware": ("硬件", "Hardware"),
+    "probe.loadFailed": ("加载失败", "Failed to load"),
+    "probe.failedLibraries": ("{libraries} 加载失败", "Failed to load {libraries}"),
     "probe.notInstalled": ("未安装 {name}", "{name} is not installed"),
     "probe.frameworkUnavailable": ("运行框架不可用", "The framework is unavailable"),
     "probe.missingLibraries": ("缺少 {libraries}", "Missing {libraries}"),
@@ -208,11 +211,12 @@ PAIRS = {
     "probe.ggmlWithoutCuda": ("这个 GGML 构建不支持 CUDA", "This GGML build does not support CUDA"),
 
     # File verification
+    "verify.managed": ("指定的路径位于 Runner 管理的模型目录中。", "The selected path is inside Runner’s managed models directory."),
+    "verify.invalid": ("{name} 文件结构无效或不完整", "{name} is malformed or incomplete"),
     "verify.noVoicesFolder": ("缺少 voices 目录", "The voices folder is missing"),
     "verify.noVoiceFiles": ("voices 目录中没有可用的音色文件", "The voices folder has no usable voice files"),
     "verify.missingFile": ("缺少 {path}", "{path} is missing"),
     "verify.unreadable": ("{name} 无法读取", "{name} cannot be read"),
-    "verify.notGguf": ("{name} 不是可读取的 GGUF 文件", "{name} is not a readable GGUF file"),
     "verify.factMismatch": ("{name} 的{fact}是 {actual}，需要 {expected}", "{name} has {fact} {actual}; {expected} is required"),
     "verify.unknown": ("未知", "unknown"),
     "verify.notOfficial": ("{name} 与官方权重不一致", "{name} does not match the official weights"),
@@ -225,6 +229,7 @@ PAIRS = {
     "config.samePorts": ("管理端口和 API 端口需要使用不同的值。", "The admin port and the API port must differ."),
 
     # Command line
+    "cli.alreadyRunning": ("TTS Faster Runner 已在运行。", "TTS Faster Runner is already running."),
     "cli.description": ("本地语音合成服务", "Local speech synthesis service"),
     "cli.serve": ("启动管理页面和 TTS API", "Start the admin page and the TTS API"),
     "cli.dataDir": ("数据目录", "Data directory"),

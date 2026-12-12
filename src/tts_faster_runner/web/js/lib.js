@@ -99,16 +99,21 @@ export const SOURCE_KEYS = ['generated', 'recorded', 'uploaded'];
 export const sourceLabel = value => tOr('source.' + value, value);
 export const modelState = value => tOr('modelState.' + value, value);
 export const backendState = value => tOr('backendState.' + value, value);
-export const libraryState = value => t('libraryState.' + (['ready', 'incompatible'].includes(value) ? value : 'missing'));
-export const tone = value => ({ready: 'ok', unavailable: 'bad', missing: 'bad', unsupported: 'bad', incompatible: 'bad'})[value] ?? 'warn';
+export const libraryState = value => t('libraryState.' + value);
+export const tone = value => ({ready: 'ok', unavailable: 'bad', missing: 'bad', unsupported: 'bad', incompatible: 'bad', failed: 'bad', error: 'bad'})[value] ?? 'warn';
 
-export const deviceLabel = device => device.id === 'cpu' ? device.name : device.name + ' (' + device.id + ')';
+export const deviceLabel = device => device.id === 'cpu' ? device.name : device.name + ' (GPU ' + device.index + ')';
+
+export function deviceName(id) {
+  if (id === 'cpu') return 'CPU';
+  const card = state.hardware.gpus?.find(gpu => gpu.id === id);
+  return card ? deviceLabel(card) : 'GPU';
+}
 
 // The device as its backend reports it, falling back to the stored id.
 export function runtimeLabel(runtime) {
   const backend = state.backends[runtime.backend];
-  const device = backend?.devices?.find(item => item.id === runtime.device);
-  return [backend?.label ?? runtime.backend, device ? deviceLabel(device) : runtime.device].filter(Boolean).join(' · ');
+  return [backend?.label ?? runtime.backend, deviceName(runtime.device)].join(' · ');
 }
 
 // Formatting

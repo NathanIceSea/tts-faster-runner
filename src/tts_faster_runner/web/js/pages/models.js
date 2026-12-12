@@ -37,7 +37,7 @@ function runtimeLine(model) {
   return join([...parts.values()].map(([label, value, text]) => html`${label} ${chip(text, tone(value))}`), ', ');
 }
 
-const STATE_TONES = {downloaded: 'ok', specified: 'ok', downloading: 'warn', failed: 'bad', missing: 'bad'};
+const STATE_TONES = {downloaded: 'ok', specified: 'ok', downloading: 'warn', failed: 'bad', missing: 'bad', damaged: 'bad'};
 
 function modelItem(model) {
   const status = model.status;
@@ -56,12 +56,14 @@ function modelItem(model) {
     actions = [button(t('common.view'), 'model-view', {id}), button(t('models.changePath'), 'model-locate', {id}),
       button(t('models.removePath'), 'model-unlink', {id, kind: 'danger'})];
   } else if (status.state === 'missing') {
-    body = html`<p class="error">${t('models.missingFiles', {files: status.missing.join(t('common.listSep'))})}</p>`;
+    body = html`<p class="error">${status.message}</p>`;
     actions = [button(t('models.changePath'), 'model-locate', {id}), button(t('models.removePath'), 'model-unlink', {id, kind: 'danger'})];
   } else {
-    if (status.state === 'failed') body = html`<details class="error"><summary>${t('models.viewReason')}</summary><p>${status.message}</p></details>`;
-    actions = [button(t(status.state === 'failed' ? 'models.redownload' : 'models.download', {size: size(model.size)}), 'model-download', {id}),
-      button(t('models.locate'), 'model-locate', {id})];
+    const retry = status.state === 'failed' || status.state === 'damaged';
+    if (retry) body = html`<details class="error"><summary>${t('models.viewReason')}</summary><p>${status.message}</p></details>`;
+    actions = [button(t(retry ? 'models.redownload' : 'models.download', {size: size(model.size)}), 'model-download', {id}),
+      status.state === 'damaged' ? button(t('common.delete'), 'model-delete', {id, kind: 'danger'}) :
+        button(t('models.locate'), 'model-locate', {id})];
   }
   return item({
     title: model.variant,
@@ -89,7 +91,7 @@ function locate(model) {
   openDialog({
     title: t('models.locate'),
     content: html`<p class="hint">${model.name}</p>
-      ${input('path', t('models.locateField'), current, {required: true, placeholder: t('models.locatePlaceholder', {path: state.service.models_dir})})}
+      ${input('path', t('models.locateField'), current, {required: true, placeholder: t('models.locatePlaceholder')})}
       <p class="hint">${t('models.requiredFiles', {files: model.files.map(file => file.path).join(t('common.listSep'))})}</p>`,
     label: t('models.useFiles'),
     submit: async data => {
@@ -111,7 +113,7 @@ function scan() {
   let scanned = '';
   const {body, submitButton} = openDialog({
     title: t('models.scan'),
-    content: html`${input('path', t('models.scanField'), '', {required: true, placeholder: t('models.scanPlaceholder', {path: state.service.models_dir})})}<div data-part="found"></div>`,
+    content: html`${input('path', t('models.scanField'), '', {required: true, placeholder: t('models.scanPlaceholder')})}<div data-part="found"></div>`,
     label: t('models.scanAction'),
     wide: true,
     submit: async data => {

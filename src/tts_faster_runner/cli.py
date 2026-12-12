@@ -11,6 +11,7 @@ import uvicorn
 from . import messages
 from .api import admin_url, create_app
 from .config import Settings
+from .instance import single_instance
 from .messages import Text, describe
 from .service import Runner
 
@@ -52,12 +53,10 @@ def _stopping_on_sigterm():
 
 
 def serve(settings, open_browser):
-    settings.prepare()
-    with _stopping_on_sigterm(), contextlib.ExitStack() as listeners:
-        # Take the ports before anything touches the data directory: a second start of the same service fails
-        # here, before its startup cleanup could remove the running service's unsaved generations.
+    with _stopping_on_sigterm(), single_instance(), contextlib.ExitStack() as listeners:
         admin_sockets = [listeners.enter_context(bind(host, settings.port)) for host in settings.hosts]
         api_sockets = [listeners.enter_context(bind(host, settings.api_port)) for host in settings.hosts]
+        settings.prepare()
         runner = Runner(settings)
         try:
             admin = uvicorn.Server(uvicorn.Config(create_app(runner, admin=True), port=settings.port))

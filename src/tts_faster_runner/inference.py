@@ -4,7 +4,6 @@ import os
 import secrets
 import socket
 import subprocess
-import sys
 import threading
 import time
 
@@ -159,10 +158,25 @@ class Worker:
                 self.log = None
 
 
+@dataclass(frozen=True)
+class ExecutionTarget:
+    python: str
+    device: str
+    versions: tuple
+    log_label: str = field(compare=False)
+
+
 @dataclass
 class Slot:
     lock: threading.Lock = field(default_factory=threading.Lock)
     worker: Worker | None = None
+    environment: ExecutionTarget | None = None
+
+    def release(self):
+        worker, self.worker = self.worker, None
+        self.environment = None
+        if worker is not None:
+            worker.close()
 
 
 class Inference:
@@ -172,6 +186,30 @@ class Inference:
         self.settings = settings
         self.slots = {}
         self.slots_lock = threading.Lock()
+        self.environments = {}
+
+    def configure(self, backend, view):
+        """Publish this backend's execution targets and retire only workers whose environment changed."""
+        framework = view["framework"]
+        versions = (view.get("python_version"), view.get("version"), framework.get("version"), framework.get("build"),
+                    tuple((lib["id"], lib["state"], lib["version"]) for lib in view["libraries"]))
+        targets = {}
+        if view["state"] == "ready":
+            for device in view["devices"]:
+                label = "cpu" if device["id"] == "cpu" else f"gpu-{device['index']}"
+                target = "cpu" if device["id"] == "cpu" else device["target"]
+                targets[device["id"]] = ExecutionTarget(view["python"], target, versions, label)
+        with self.slots_lock:
+            self.environments[backend] = targets
+            slots = list(self.slots.items())
+        for device, slot in slots:
+            # Active requests retire their own worker on completion.
+            if slot.lock.acquire(blocking=False):
+                try:
+                    if slot.worker and slot.worker.backend == backend and slot.environment != targets.get(device):
+                        slot.release()
+                finally:
+                    slot.lock.release()
 
     def loaded(self):
         """The model each device holds. A worker is replaced under its slot's lock, so read each one once."""
@@ -187,29 +225,36 @@ class Inference:
         for slot in slots:
             with slot.lock:
                 if slot.worker is not None and slot.worker.model_id == model_id:
-                    slot.worker.close()
-                    slot.worker = None
+                    slot.release()
 
     def synthesize(self, runtime, request):
-        device = runtime["device"]
+        device, backend = runtime["device"], runtime["backend"]
         with self.slots_lock:
             slot = self.slots.setdefault(device, Slot())
         with slot.lock:
+            with self.slots_lock:
+                environment = self.environments[backend].get(device)
+            if environment is None:
+                raise RunnerError(Text("error.deviceInvalid"), "runtime_unavailable", 503)
+            # Only the worker sees the process-local CUDA ordinal. Scheduling uses the physical GPU.
+            execution = runtime | {"device": environment.device}
             try:
-                if slot.worker is not None and slot.worker.key != runtime_key(runtime):
-                    worker, slot.worker = slot.worker, None
-                    worker.close()
+                if slot.worker and (slot.environment != environment or slot.worker.key != runtime_key(execution)):
+                    slot.release()
                 if slot.worker is None:
-                    python = self.settings.runtime_python.get(runtime["backend"], sys.executable)
-                    log = self.settings.root / f"worker-{device.replace(':', '-')}.log"
-                    slot.worker = Worker(python, runtime, log)
+                    log = self.settings.root / f"worker-{environment.log_label}.log"
+                    slot.worker = Worker(environment.python, execution, log)
+                    slot.environment = environment
                 result = slot.worker.call("speech", request=request)
                 return np.frombuffer(result, dtype="<f4")
             except (OSError, EOFError, ValueError) as exc:
-                if slot.worker is not None:
-                    worker, slot.worker = slot.worker, None
-                    worker.close()
+                slot.release()
                 raise RunnerError(Text("error.workerInterrupted", detail=describe(exc)), "runtime_unavailable", 503) from exc
+            finally:
+                with self.slots_lock:
+                    current = self.environments[backend].get(device)
+                if current != environment:
+                    slot.release()
 
     def close(self):
         """Stop every worker; one that fails to stop does not keep the others running."""
@@ -217,9 +262,7 @@ class Inference:
             slots = list(self.slots.values())
         for slot in slots:
             with slot.lock:
-                worker, slot.worker = slot.worker, None
-                if worker is not None:
-                    try:
-                        worker.close()
-                    except Exception:
-                        pass
+                try:
+                    slot.release()
+                except Exception:
+                    pass

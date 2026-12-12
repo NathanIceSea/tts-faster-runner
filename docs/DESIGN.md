@@ -53,6 +53,8 @@ A model family groups related entries on the Models page. The individual model d
 
 A voice explicitly selects a backend that can load its model and a device that backend can drive. This gives the author control over where a voice runs and allows frequently used voices to be placed on different devices when that avoids repeated loads.
 
+A saved GPU choice refers to a physical card by its UUID. The interface identifies that card by name and host index, such as NVIDIA GeForce RTX 2080 (GPU 0). A backend can see a subset of the cards in a different order, so Runner matches the identities reported by the host and the backend and resolves the execution ordinal separately for each backend. A device that cannot be matched remains unavailable.
+
 The backend uses a framework such as GGML or PyTorch and may depend on additional libraries or language resources. The Runtime page exposes these layers for diagnosis. A voice stores the backend and device, while the Python environment that supplies their dependencies is configured for the deployment.
 
 #### Model-Specific Voice Parameters
@@ -67,7 +69,7 @@ Studio uses temporary audio for comparisons and the sample library holds audio t
 
 #### Temporary Generations
 
-A generation pairs the audio from a Studio run with a record of the configuration used to produce it. Keeping several temporary results lets the author compare outcomes during a single tuning session.
+A generation pairs the audio from a Studio run with a record of the configuration used to produce it. Keeping several temporary results lets the author compare outcomes during a single tuning session. Playing, saving, and discarding these results remain available if the model files go away.
 
 #### Saved Samples and Reference Audio
 
@@ -87,17 +89,17 @@ Model preparation establishes which weight files Runner can load. Runtime prepar
 
 Each catalog entry can be supplied by a download from a pinned repository revision or by attaching existing files. Both paths make the same model entry ready once its required files pass verification. A directory scan can recognize several catalog entries at once, and the author confirms which matches to use.
 
-The model view shows the action that fits the current state. Runner can download, cancel, or retry a download. Files attached from an existing location are managed by the user, so the available actions edit or remove the association. If a recorded location becomes invalid, the model becomes unavailable and the saved association gives the author a starting point for repair.
+The model view shows the action that fits the current state. Runner can download, cancel, or retry a download. The download directory is reserved for Runner. Paths supplied by the user must be outside it, including the targets of linked files and folders. Directory scans skip the managed tree. Runner resolves paths and compares normalized names while retaining the filesystem spelling for access. For user-managed files the available actions edit or remove the association. If a recorded location becomes invalid, the model becomes unavailable and the saved association gives the author a starting point for repair.
 
 #### Model Identity Verification
 
 Verification checks the facts that distinguish the model entry. GGUF headers identify the architecture, model type, size, and quantization, with checks for the matching speech tokenizer. Official Qwen3-TTS Safetensors models use their repository layout and configuration together with the tensor data type. Kokoro uses a hash for its official weights and checks for the files needed by the model, including an available voice collection.
 
-Format-specific checks allow a compatible local GGUF conversion to be recognized by its metadata. Runner verifies downloaded and attached files when registering them. Later readiness checks use the recorded paths and check file presence, with expected sizes checked for downloaded files where the catalog provides them.
+Format-specific checks allow a compatible local GGUF conversion to be recognized by its metadata. Runner also checks that GGUF and Safetensors tensor descriptions fit the data in each file. Downloads must match the catalog sizes for individual files. Registration and subsequent readiness checks share these rules. A bounded cache reuses metadata and digest results for unchanged files, keyed by resolved path, file identity, size and modification time.
 
 #### Hardware and Dependency Detection
 
-Detection starts with the machine's hardware and probes the backends that can run on it. A probe checks the framework build, available devices, and libraries in the Python environment selected for that backend. A GPU enters the device choices only when the backend and framework can use that GPU. The Runtime page reports the CPU and the detected GPUs as devices, including NVIDIA driver and CUDA information with the corresponding GPU.
+Detection starts with the machine's hardware and probes the backends that can run on it. A probe checks the framework build, imports required modules and backend entry points, and enumerates devices in the Python environment selected for that backend. A small arithmetic operation tests PyTorch execution on each visible CUDA device without loading model weights. A GPU enters the device choices only when the backend and framework can use that GPU. The Runtime page reports the CPU and the detected GPUs as devices, including NVIDIA driver and CUDA information with the corresponding GPU.
 
 Backend requirements and language-specific requirements are tracked separately. A missing required library blocks the backend, while a missing language resource blocks synthesis for the affected language and explains its availability in the editor. The page gives installation commands for components the user can add and offers CPU or CUDA builds of PyTorch where appropriate. The driver and supported GPU targets determine the eligible CUDA build, and the user controls installation and the size of the resulting environment.
 
@@ -109,7 +111,7 @@ Runner uses one set of configuration rules for editing saved voices and tuning d
 
 Validity establishes whether a configuration can be saved. It requires a ready model, a supported backend, a valid device selection, and well-formed parameters. When detection has identified the backend's devices, the choice must match one of them. While detection is pending, Runner checks that the device type is compatible with the backend.
 
-Runtime readiness establishes whether a configuration can produce audio now. It also checks the current backend and device status, language requirements, and referenced sample or speaker files. The management view, client voice list, client synthesis, and Studio generation share that decision and its failure reasons. The management view can show a check in progress, while synthesis gives active detection a bounded time to finish before judging readiness.
+Runtime readiness establishes whether a configuration can produce audio now. It also checks the current backend and device status, language requirements, and referenced sample or speaker files. The management view, client voice list, client synthesis, and Studio generation share that decision and its failure reasons. The management view can show a check in progress, while synthesis waits a bounded time for just the selected backend.
 
 #### Parameter Compatibility When Switching Models
 
@@ -135,7 +137,7 @@ For clients that expect a generic model name, `tts-1` delegates model selection 
 
 #### Configuration Snapshots and Repeatability
 
-A Studio result records the model, backend, device, parameter values, text, and effective seed. Runner generates a random seed when the author leaves it blank. Reloading a result restores the configuration and seed so the author can repeat the run or change a single parameter for comparison.
+A Studio result records the model, backend, device, parameter values, text, and effective seed. Runner generates a random seed when the author leaves it blank. Loading settings restores only the voice configuration. Studio keeps the current input text and seed field, including a blank seed, so the author can compare configurations under the same input conditions. To repeat a particular run, the author can copy its text and seed from the result.
 
 Repeatability depends on the same effective inputs, including the model files, runtime, and reference audio and transcript when used. The snapshot stores parameter values and the reference sample ID, along with the sample name at the time of generation. Audio and transcript are read from the referenced sample when it is used again, so changes to that sample can change a subsequent render. Capturing the run's configuration lets the result retain its meaning when a saved voice is renamed, edited, or deleted.
 
@@ -199,7 +201,7 @@ Workers return audio for the service to encode. Studio uses WAV for preview, whi
 
 #### Device Scheduling and Loaded Model Reuse
 
-Each active device has one worker slot and handles synthesis requests serially. Different devices can run independently. Requests with the same model, backend, device, and resolved weight files reuse the loaded worker. A change to any of those inputs replaces it, which bounds the device's loaded model state and makes repeated calls with the same configuration cheaper.
+Each active device has one worker slot and handles synthesis requests serially. Different devices can run independently. Requests with the same model, backend, physical device and weight paths reuse the loaded worker while its environment remains unchanged. A runtime check compares the interpreter, backend and framework versions, framework build, dependency versions and availability, and the device mapping. A change retires the affected worker after any active request finishes. The next request loads the model on demand.
 
 Model loading and synthesis have a ten-minute worker communication timeout, which accommodates slow storage and substantial CPU work. Interrupted worker communication releases the slot so a later request can start a fresh worker. For seeded output, the worker passes a seed to the backend for each segment. The faster-qwen3-tts worker captures its CUDA Graph during loading so that graph setup happens before the first seeded synthesis call.
 
@@ -224,12 +226,12 @@ Registering a download follows file verification. Completion checks the job's id
 
 A saved voice's reference protects the sample from deletion. Voices that use a transcript also protect it from being cleared. Generation provenance can keep the original sample name for display, while a usable reference still requires the underlying sample.
 
-A weight file can serve several model entries. For example, GGUF models at the same quantization can share a tokenizer from the same repository revision. Removing a download preserves files that other downloaded or attached models still reference. Runner releases workers that hold the model when its files are deleted or its binding changes, so subsequent requests load the current files.
+A weight file can serve several model entries. For example, GGUF models at the same quantization can share a tokenizer from the same repository revision. Removing a download preserves files that other registered downloads still reference. Runner releases workers that hold the model when its files are deleted or its binding changes, so subsequent requests load the current files.
 
 For managed files, Runner completes deletion of the required files before committing the corresponding record removal. If deletion fails, the record stays available for retry. Removing model files or a location keeps the saved voices, which can become available again when the files are restored.
 
 #### Startup Cleanup, Shutdown, and Diagnostics
 
-The service binds both listener sockets before it initializes Runner and clears stale temporary generations. A duplicate launch on the same endpoints therefore fails during binding, before it can remove the running service's preview files. During a session, Runner bounds the number of retained Studio results and removes the oldest when the limit is reached.
+One service instance manages the host's devices. Startup reserves an operating system name before binding the listeners or initializing the data directory, even when the requested ports and data directory differ. Windows uses a global named mutex and Linux uses an abstract socket within the network namespace. Process exit releases the reservation, allowing the next instance to clear stale temporary generations. During a session, Runner bounds the number of retained Studio results and removes the oldest when the limit is reached.
 
-On shutdown, Runner terminates active download processes and closes inference workers. Workers normally stop when their connection closes, with termination available if a process fails to exit. The status view shows the loaded model per device, recent errors, and logs. Worker logs rotate by size, successful download logs are removed, and failed download logs are retained for inspection and can be deleted.
+On shutdown, Runner terminates active download processes and closes inference workers. Workers normally stop when their connection closes, with termination available if a process fails to exit. The status view shows the loaded model per device, recent errors, and logs. Detection failures end the check with an error and put diagnostic details in the detection log. Worker and detection logs rotate by size. Successful download logs are removed, and failed download logs are retained for inspection and can be deleted.

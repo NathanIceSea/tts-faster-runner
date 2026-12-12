@@ -299,6 +299,7 @@ main[data-page="studio"] { display: flex; flex-direction: column; height: 100vh;
 .studio-head select { flex: 1; height: 30px; font-size: 13px; }
 .studio-body { flex: 1; min-height: 0; overflow: auto; }
 .studio-config { padding: 18px 20px; }
+.studio-missing { padding: 0 20px 18px; }
 .studio-text { display: grid; gap: 14px; padding: 18px 20px; border-top: 1px solid var(--border); }
 .studio-text input[name=seed] { max-width: 12em; }
 .studio-run { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 12px 20px;

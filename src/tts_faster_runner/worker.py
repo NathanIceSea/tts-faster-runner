@@ -104,8 +104,14 @@ class Kokoro:
 
     def english_reader(self):
         if importlib.util.find_spec("en_core_web_sm") is not None:
-            pipeline = self.pipeline("a")
-            return lambda text: token_phonemes(*pipeline.g2p(text))
+            try:
+                from spacy.util import is_package
+                if is_package("en_core_web_sm"):
+                    pipeline = self.pipeline("a")
+                    return lambda text: token_phonemes(*pipeline.g2p(text))
+            except Exception:
+                # Broken optional English resources must not block a Mandarin voice.
+                traceback.print_exc()
         try:
             from misaki.espeak import EspeakFallback
             espeak = EspeakFallback(british=False)

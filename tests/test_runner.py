@@ -6,7 +6,9 @@ import re
 import signal
 import socket
 import struct
+import subprocess
 import sys
+import threading
 import types
 import wave
 
@@ -14,7 +16,7 @@ from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 
-from tts_faster_runner import __version__, cli, messages, probe as probes, service
+from tts_faster_runner import __version__, cli, inference, messages, probe as probes, service, verify
 from tts_faster_runner.api import admin_cookie, create_app
 from tts_faster_runner.audio import RATE, pcm16, wav_bytes
 from tts_faster_runner.catalog import BACKENDS, FileSpec, MODELS, Model, torch_cuda_build as catalog_build
@@ -29,12 +31,17 @@ BASE_Q8 = "qwen3-tts-12hz-0.6b-base-gguf-q8_0"
 LARGE_Q8 = "qwen3-tts-12hz-1.7b-base-gguf-q8_0"
 PRESET_Q8 = "qwen3-tts-12hz-0.6b-customvoice-gguf-q8_0"
 DESIGN_Q8 = "qwen3-tts-12hz-1.7b-voicedesign-gguf-q8_0"
-CUDA = {"backend": "qwentts", "device": "cuda:0"}
+GPU0 = "GPU-00000000-aaaa-bbbb-cccc-000000000000"
+GPU1 = "GPU-11111111-aaaa-bbbb-cccc-111111111111"
+CUDA = {"backend": "qwentts", "device": GPU0}
 
 
 class StubAudio:
     def __init__(self):
         self.requests = []
+
+    def configure(self, backend, view):
+        pass
 
     def synthesize(self, runtime, request):
         self.requests.append((runtime, request))
@@ -51,13 +58,13 @@ class StubAudio:
 
 
 def probe(backend):
-    devices = [{"id": "cuda:0", "name": "GPU"}] if backend == "qwentts" else [{"id": "cpu", "name": "CPU"}]
+    devices = [{"id": GPU0, "target": "cuda:0"}] if backend == "qwentts" else [{"id": "cpu", "name": "CPU"}]
     return {"python": "python", "backend": {"state": "ready", "version": "test", "installed": True},
             "framework": {"state": "ready", "version": "1", "build": "test", "devices": devices},
             "libraries": [{"state": "ready"} for _ in BACKENDS[backend].libraries]}
 
 
-TURING = {"id": "cuda:0", "name": "GPU", "memory": 8, "driver": "1", "capability": "7.5", "cuda": "13.5"}
+TURING = {"id": GPU0, "index": 0, "name": "GPU", "memory": 8, "driver": "1", "capability": "7.5", "cuda": "13.5"}
 
 
 def hardware(*gpus):
@@ -65,19 +72,21 @@ def hardware(*gpus):
 
 
 def gguf(path, metadata):
-    """Write a header-only GGUF file. A string array checks that the reader skips arrays."""
+    """Write a minimal GGUF file with a single float. A string array checks that the reader skips arrays."""
     def text(value):
         data = value.encode()
         return struct.pack("<Q", len(data)) + data
     items = list(metadata.items()) + [("tokenizer.ggml.tokens", ["a", "bc"])]
     with open(path, "wb") as stream:
-        stream.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)))
+        stream.write(b"GGUF" + struct.pack("<IQQ", 3, 1, len(items)))
         for key, value in items:
             stream.write(text(key))
             if isinstance(value, list):
                 stream.write(struct.pack("<IIQ", 9, 8, len(value)) + b"".join(text(item) for item in value))
             else:
                 stream.write(struct.pack("<I", 8) + text(value))
+        stream.write(text("test") + struct.pack("<IQIQ", 1, 1, 0, 0))
+        stream.write(bytes(-stream.tell() % 32) + bytes(4))
 
 
 def qwen_files(directory, model_id):
@@ -214,7 +223,7 @@ def test_voice_generation_and_sample_flow(server, tmp_path):
     with wave.open(io.BytesIO(result.content)) as audio:
         assert audio.getframerate() == RATE and audio.getnframes() == RATE // 2
     runtime, request = inference.requests[-1]
-    assert runtime["model_id"] == LARGE_Q8 and runtime["device"] == "cuda:0"
+    assert runtime["model_id"] == LARGE_Q8 and runtime["device"] == GPU0
     assert request["sample"]["transcript"] == first["text"] and "sample_id" not in request["params"]
     assert client.public.post("/v1/audio/speech", json=speech | {"response_format": "mp3"}).headers["content-type"] == "audio/mpeg"
     assert client.public.post("/v1/audio/speech", json=speech | {"model": BASE_Q8}).json()["error"]["code"] == "model_mismatch"
@@ -244,7 +253,7 @@ def test_unavailable_voices_are_hidden_from_clients(server, tmp_path):
     assert ok(client.get("/admin/api/state"))["voices"][0]["problem"] == "英语需要 spaCy 英语模型"
     runner.backends["qwentts"] = ready | {"devices": []}
     state = ok(client.get("/admin/api/state"))
-    assert state["voices"][0]["problem"] == "qwentts.cpp 无法使用 cuda:0"
+    assert state["voices"][0]["problem"] == "qwentts.cpp 无法使用 GPU 0"
     assert ok(client.public.get("/v1/audio/voices"))["data"] == []
     for spec in MODELS[PRESET_Q8].files:
         (tmp_path / "weights" / spec.path).unlink()
@@ -263,7 +272,7 @@ def test_environment_is_reported_layer_by_layer(server, monkeypatch):
         "libraries": libraries}, "unused", hardware())
     assert view["framework"]["label"] == "PyTorch" and view["devices"] == [{"id": "cpu", "name": "CPU"}]
     # The CPU build cannot reach the card: switching to the CUDA build the driver supports is offered.
-    assert view["framework"]["unusable"] == [{"id": "cuda:0", "name": "GPU"}] and view["framework"]["unusable_reason"] == ""
+    assert view["framework"]["unusable"] == [{"id": GPU0, "index": 0, "name": "GPU"}] and view["framework"]["unusable_reason"] == ""
     assert [option["command"] for option in view["framework"]["install"]] == [
         "& 'C:/py/python.exe' -m pip uninstall -y torch; "
         "& 'C:/py/python.exe' -m pip install torch --index-url https://download.pytorch.org/whl/cu134"]
@@ -283,22 +292,24 @@ def test_environment_is_reported_layer_by_layer(server, monkeypatch):
 
 def test_deleting_a_download_keeps_shared_files(server, monkeypatch):
     client, runner, _ = server
-    shared = FileSpec("codec", "codec.gguf", 3)
+    shared = FileSpec("codec", "codec.bin", 3)
     first = Model("first", MODELS[BASE_Q8].family, "A", "gguf", "Q8_0", "repo/x", "rev",
-                  (FileSpec("talker", "a.gguf", 3), shared), ("qwentts",), MODELS[BASE_Q8].params, "qwen", 270)
+                  (FileSpec("talker", "a.bin", 3), shared), ("qwentts",), MODELS[BASE_Q8].params, "qwen", 270)
     second = Model("second", MODELS[BASE_Q8].family, "B", "gguf", "Q8_0", "repo/x", "rev",
-                   (FileSpec("talker", "b.gguf", 3), shared), ("qwentts",), MODELS[BASE_Q8].params, "qwen", 270)
+                   (FileSpec("talker", "b.bin", 3), shared), ("qwentts",), MODELS[BASE_Q8].params, "qwen", 270)
     monkeypatch.setattr(service, "MODELS", {"first": first, "second": second})
     directory = runner._download_dir(first)
     directory.mkdir(parents=True)
-    for name in ("a.gguf", "b.gguf", "codec.gguf"):
+    for name in ("a.bin", "b.bin", "codec.bin"):
         (directory / name).write_bytes(b"abc")
     with runner.db.connect(write=True) as db:
         runner.db.mark_downloaded("first", db)
         runner.db.mark_downloaded("second", db)
     assert set(models_by_state(client).values()) == {"downloaded"}
+    (directory / "a.bin").write_bytes(b"ab")
+    assert models_by_state(client) == {"first": "damaged", "second": "downloaded"}
     ok(client.delete("/admin/api/models/first/files"))
-    assert not (directory / "a.gguf").exists() and (directory / "codec.gguf").exists()
+    assert not (directory / "a.bin").exists() and (directory / "codec.bin").exists()
     ok(client.delete("/admin/api/models/second/files"))
     assert not any(directory.iterdir())
     assert set(models_by_state(client).values()) == {"absent"}
@@ -381,8 +392,8 @@ def test_messages_follow_the_request_language_and_data_does_not(server, tmp_path
     runner.backends["qwentts"] = runner.backends["qwentts"] | {"devices": []}
     english = {"Accept-Language": "en-US,en;q=0.9"}
     state = {language: ok(client.get("/admin/api/state", headers={"Accept-Language": language})) for language in ("zh", "en")}
-    assert state["zh"]["voices"][0]["problem"] == "qwentts.cpp 无法使用 cuda:0"
-    assert state["en"]["voices"][0]["problem"] == "qwentts.cpp cannot use cuda:0"
+    assert state["zh"]["voices"][0]["problem"] == "qwentts.cpp 无法使用 GPU 0"
+    assert state["en"]["voices"][0]["problem"] == "qwentts.cpp cannot use GPU 0"
     assert state["zh"]["voices"][0]["params"] == state["en"]["voices"][0]["params"] == voice["params"]
     model = {language: next(m for m in state[language]["models"] if m["id"] == PRESET_Q8) for language in state}
     assert [p["label"] for p in model["zh"]["params"]] == ["语言", "内置音色"]
@@ -390,7 +401,7 @@ def test_messages_follow_the_request_language_and_data_does_not(server, tmp_path
     assert model["en"]["params"][0]["options"][0] == {"value": "Chinese", "label": "Chinese"}
     refused = client.public.post("/v1/audio/speech", headers=english, json={"model": "tts-1", "input": "Hi", "voice": voice["id"]})
     assert refused.status_code == 409 and refused.json()["error"]["message"] == (
-        "This voice is unavailable: qwentts.cpp cannot use cuda:0")
+        "This voice is unavailable: qwentts.cpp cannot use GPU 0")
     wrong = client.post("/admin/api/voices", headers=english, json={"name": "x", "model_id": "nothing", "runtime": CUDA,
                                                                      "params": {}})
     assert wrong.json()["error"]["message"] == "Model not found."
@@ -463,12 +474,12 @@ def test_configurations_are_checked_by_type_and_by_detected_devices(server, tmp_
 def test_deleting_model_files_lets_go_of_them_first(server, monkeypatch):
     client, runner, inference = server
     model = Model("only", MODELS[BASE_Q8].family, "A", "gguf", "Q8_0", "repo/x", "rev",
-                  (FileSpec("talker", "a.gguf", 3), FileSpec("codec", "c.gguf", 3)), ("qwentts",),
+                  (FileSpec("talker", "a.bin", 3), FileSpec("codec", "c.gguf", 3)), ("qwentts",),
                   MODELS[BASE_Q8].params, "qwen", 270)
     monkeypatch.setattr(service, "MODELS", {"only": model})
     directory = runner._download_dir(model)
     directory.mkdir(parents=True)
-    (directory / "a.gguf").write_bytes(b"abc")
+    (directory / "a.bin").write_bytes(b"abc")
     (directory / "c.gguf").mkdir()  # Stands for a file that cannot be deleted.
     with runner.db.connect(write=True) as db:
         runner.db.mark_downloaded("only", db)
@@ -536,12 +547,12 @@ def test_ggml_offers_devices_only_with_cuda(monkeypatch):
         cuda_major = 0
 
     monkeypatch.setitem(sys.modules, "qwentts_cpp", types.SimpleNamespace(QwenLibrary=Library))
-    monkeypatch.setattr(probes, "nvidia_gpus", lambda: [{"id": "cuda:0", "name": "GPU"}])
+    monkeypatch.setattr(probes, "cuda_ids", lambda: [GPU0])
     with pytest.raises(RuntimeError) as failure:
         probes.ggml()
     assert messages.render(messages.describe(failure.value), "en") == "This GGML build does not support CUDA"
     Library.cuda_major = 12
-    assert probes.ggml()["devices"] == [{"id": "cuda:0", "name": "GPU"}]
+    assert probes.ggml()["devices"] == [{"id": GPU0, "target": "cuda:0"}]
 
 
 def test_english_words_without_phonemes_are_left_out():
@@ -586,11 +597,11 @@ def test_the_machine_decides_which_backends_are_offered(tmp_path):
         checked.append(backend)
         report = probe(backend)
         if backend == "qwentts":
-            report["framework"]["devices"] = [{"id": "cuda:0", "name": "GPU"}, {"id": "cuda:1", "name": "RTX 4090"}]
+            report["framework"]["devices"] = [{"id": GPU0, "target": "cuda:0"}, {"id": GPU1, "target": "cuda:1"}]
         return report
 
-    ada = {"id": "cuda:1", "name": "RTX 4090", "memory": 24, "driver": "1", "capability": "8.9", "cuda": "13.5"}
-    for case, (gpus, offered) in enumerate((((TURING, ada), ["cuda:0"]), ((ada,), None), ((), None))):
+    ada = {"id": GPU1, "index": 1, "name": "RTX 4090", "memory": 24, "driver": "1", "capability": "8.9", "cuda": "13.5"}
+    for case, (gpus, offered) in enumerate((((TURING, ada), [GPU0]), ((ada,), None), ((), None))):
         checked.clear()
         runner = Runner(Settings.read(tmp_path / f"data-{case}"), StubAudio(), recording_probe,
                         lambda: {"cpu": {}, "gpus": list(gpus)})
@@ -622,11 +633,11 @@ def test_pytorch_is_offered_in_both_builds_where_both_run():
     for gpus in ([], [pascal]):
         install, _, _ = service.framework_advice("kokoro", missing, gpus, "& 'py' -m ")
         assert [option["command"] for option in install] == [cpu_only]
-    # A CUDA build that lacks the card's architecture, and a driver too old for any CUDA build.
+    # Reinstalling a CUDA build cannot fix a hidden card. A CPU-only build can be switched.
     cuda_build = {"state": "ready", "build": "CUDA 12.6", "devices": [{"id": "cpu", "name": "CPU"}]}
     install, unusable, help_text = service.framework_advice("kokoro", cuda_build, [TURING | {"cuda": "12.9"}], "& 'py' -m ")
-    assert unusable == [{"id": "cuda:0", "name": "GPU"}] and help_text == ""
-    assert install[0]["command"].endswith("pip install torch --index-url https://download.pytorch.org/whl/cu128")
+    assert unusable == [{"id": GPU0, "index": 0, "name": "GPU"}] and help_text == ""
+    assert install == []
     install, unusable, help_text = service.framework_advice("kokoro", cuda_build, [TURING | {"cuda": "12.4"}], "& 'py' -m ")
     assert install == [] and help_text == Text("framework.pytorch.driverTooOld")
     # qwentts.cpp installs its own framework.
@@ -637,27 +648,33 @@ def test_pytorch_is_offered_in_both_builds_where_both_run():
 
 def test_cards_are_read_with_their_compute_capability(monkeypatch):
     answers = {
-        "index,name,memory.total,driver_version,compute_cap": "0, NVIDIA GeForce RTX 2080, 8192, 621.24, 7.5\n",
-        "index,name,memory.total,driver_version": "0, Old Card, 4096, 470.00\n",
+        "index,uuid,name,memory.total,driver_version,compute_cap": f"0, {GPU0}, NVIDIA GeForce RTX 2080, 8192, 621.24, 7.5\n",
+        "index,uuid,name,memory.total,driver_version": f"0, {GPU0}, Old Card, 4096, 470.00\n",
     }
     monkeypatch.setattr(probes, "_run", lambda command: answers.get(command[1].split("=", 1)[1], ""))
-    assert probes.nvidia_gpus() == [{"id": "cuda:0", "name": "NVIDIA GeForce RTX 2080", "memory": 8,
+    assert probes.nvidia_gpus() == [{"id": GPU0, "index": 0, "name": "NVIDIA GeForce RTX 2080", "memory": 8,
                                      "driver": "621.24", "capability": "7.5"}]
     # A driver that cannot report the capability is asked without it.
-    answers["index,name,memory.total,driver_version,compute_cap"] = "Field \"compute_cap\" is not a valid field\n"
-    assert probes.nvidia_gpus() == [{"id": "cuda:0", "name": "Old Card", "memory": 4, "driver": "470.00",
+    answers["index,uuid,name,memory.total,driver_version,compute_cap"] = "Field \"compute_cap\" is not a valid field\n"
+    assert probes.nvidia_gpus() == [{"id": GPU0, "index": 0, "name": "Old Card", "memory": 4, "driver": "470.00",
                                      "capability": None}]
 
 
-def test_pytorch_offers_only_cards_its_build_has_code_for(monkeypatch):
-    cards = {0: ("RTX 2080", (7, 5)), 1: ("RTX 5090", (12, 0))}
+def test_pytorch_only_offers_cards_that_execute_a_kernel(monkeypatch):
+    # CUDA is visible, but the installed kernels fail on the second card.
     cuda = types.SimpleNamespace(is_available=lambda: True, device_count=lambda: 2,
-                           get_arch_list=lambda: ["sm_75", "sm_80", "sm_86", "sm_90", "compute_90"],
-                           get_device_name=lambda index: cards[index][0],
-                           get_device_capability=lambda index: cards[index][1])
-    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda, __version__="2.6.0+cu126",
-                                                               version=types.SimpleNamespace(cuda="12.6")))
-    assert probes.pytorch()["devices"] == [{"id": "cpu", "name": "CPU"}, {"id": "cuda:0", "name": "RTX 2080"}]
+                                 get_device_properties=lambda i: types.SimpleNamespace(uuid=(GPU1, GPU0)[i][4:]))
+
+    def ones(size, device):
+        if device == "cuda:1":
+            raise RuntimeError("no kernel image for sm_80")
+        return types.SimpleNamespace(add_=lambda n: types.SimpleNamespace(item=lambda: 1 + n))
+
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda, ones=ones, __version__="2.6.0+cu126",
+                                                                   version=types.SimpleNamespace(cuda="12.6")))
+    report = probes.pytorch()
+    assert report["devices"] == [{"id": "cpu", "name": "CPU"}, {"id": GPU1, "target": "cuda:0"}]
+    assert "sm_80" in report["failures"][0]
 
 
 def torch_checkpoint(directory, model_id, dtype="BF16"):
@@ -666,10 +683,11 @@ def torch_checkpoint(directory, model_id, dtype="BF16"):
         path = directory / spec.path
         path.parent.mkdir(parents=True, exist_ok=True)
         if spec.path.endswith(".safetensors"):
+            length = 2 if spec.role == "weights" else 4
             header = json.dumps({"__metadata__": {"format": "pt"},
                                  "weight": {"dtype": dtype if spec.role == "weights" else "F32", "shape": [1],
-                                            "data_offsets": [0, 2]}}).encode()
-            path.write_bytes(struct.pack("<Q", len(header)) + header + b"\0\0")
+                                            "data_offsets": [0, length]}}).encode()
+            path.write_bytes(struct.pack("<Q", len(header)) + header + bytes(length))
         elif spec.path.endswith(".json"):
             path.write_text(json.dumps(dict(spec.expect)), encoding="utf-8")
         else:
@@ -692,18 +710,18 @@ def test_pytorch_checkpoints_are_told_apart_by_config_and_data_type(server, tmp_
 
 
 def test_turing_runs_both_qwen_backends_and_newer_cards_only_pytorch(tmp_path):
-    ada = TURING | {"id": "cuda:1", "name": "RTX 4090", "capability": "8.9"}
+    ada = TURING | {"id": GPU1, "index": 1, "name": "RTX 4090", "capability": "8.9"}
     pascal = TURING | {"capability": "6.1"}
 
     def both(backend):
         report = probe(backend)
-        report["framework"]["devices"] = [{"id": "cpu", "name": "CPU"}, {"id": "cuda:0", "name": "GPU"},
-                                          {"id": "cuda:1", "name": "RTX 4090"}]
+        report["framework"]["devices"] = [{"id": "cpu", "name": "CPU"}, {"id": GPU0, "target": "cuda:0"},
+                                          {"id": GPU1, "target": "cuda:1"}]
         return report
 
     for case, (gpus, qwentts, torch_devices) in enumerate((
-            ((TURING,), ["cuda:0"], ["cuda:0"]), ((ada,), None, ["cuda:1"]), ((pascal,), None, None),
-            ((TURING, ada), ["cuda:0"], ["cuda:0", "cuda:1"]))):
+            ((TURING,), [GPU0], [GPU0]), ((ada,), None, [GPU1]), ((pascal,), None, None),
+            ((TURING, ada), [GPU0], [GPU0, GPU1]))):
         runner = Runner(Settings.read(tmp_path / f"data-{case}"), StubAudio(), both,
                         lambda gpus=gpus: {"cpu": {}, "gpus": list(gpus)})
         try:
@@ -763,6 +781,7 @@ def test_the_pytorch_engine_passes_each_voice_to_its_method():
 
 def test_a_library_of_the_wrong_version_makes_the_backend_unavailable(monkeypatch):
     versions = {"transformers": "5.24.1"}
+    monkeypatch.setattr(probes.importlib, "import_module", lambda name: types.SimpleNamespace(FasterQwen3TTS=object))
     monkeypatch.setattr(probes, "_version", lambda name: versions.get(name, "1.0"))
     monkeypatch.setattr(probes.importlib.util, "find_spec", lambda name: object())
     monkeypatch.setitem(probes.FRAMEWORK_CHECKS, "pytorch", lambda: {"version": "2", "build": "CUDA", "devices": []})
@@ -848,3 +867,203 @@ def test_a_python_too_new_for_the_backend_gets_no_commands(monkeypatch):
     assert [library["install"] for library in view["libraries"]] == [""] * len(view["libraries"])
     # qwentts.cpp installs on it, so its commands stay.
     assert not probes.check(BACKENDS["qwentts"])["python_too_new"]
+
+
+def test_managed_directory_cannot_be_attached_or_scanned(server, tmp_path):
+    client, runner, _ = server
+    managed = runner._download_dir(MODELS[BASE_Q8])
+    qwen_files(managed, BASE_Q8)
+    file = managed / MODELS[BASE_Q8].files[0].path
+    for path in (file, managed, managed / ".." / managed.name):
+        result = client.put(f"/admin/api/models/{BASE_Q8}/location", json={"path": str(path)})
+        assert result.status_code == 400 and "Runner" in result.json()["error"]["message"]
+    for action in ("scan", "scan/apply"):
+        data = {"path": str(managed)}
+        if action.endswith("apply"):
+            data["model_ids"] = [BASE_Q8]
+        assert client.post("/admin/api/" + action, json=data).status_code == 400
+    # Scanning a parent still finds external weights, even if the managed tree comes first.
+    root = runner.settings.root
+    assert runner.scan(str(root)) == []
+    external = root / "models-local"
+    qwen_files(external, LARGE_Q8)
+    assert runner.apply_scan(str(root), [LARGE_Q8, BASE_Q8]) == 1
+    assert models_by_state(client)[BASE_Q8] == "absent"
+    paths = runner.set_location(LARGE_Q8, str(external / ".." / external.name))
+    assert all(Path(path).parent == external for path in paths.values())
+    assert verify.managed(tmp_path / "cafe\u0301" / "x", tmp_path / "caf\u00e9")
+
+
+def test_external_model_cannot_borrow_managed_files_through_links(server, tmp_path):
+    client, runner, _ = server
+    external = tmp_path / "links"
+    qwen_files(external, LARGE_Q8)
+    codec = external / MODELS[LARGE_Q8].files[1].path
+    runner.set_location(LARGE_Q8, str(external))
+    managed = runner.settings.models_dir / codec.name
+    codec.rename(managed)
+    try:
+        codec.symlink_to(managed)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable: {exc}")
+    assert models_by_state(client)[LARGE_Q8] == "missing"
+    assert runner.scan(str(external)) == []
+    assert runner.apply_scan(str(external), [LARGE_Q8]) == 0
+    assert client.put(f"/admin/api/models/{LARGE_Q8}/location", json={"path": str(external)}).status_code == 400
+
+
+def test_model_structure_is_checked_at_registration_and_after_change(server, tmp_path):
+    client, runner, _ = server
+    folder = tmp_path / "local"
+    qwen_files(folder, DESIGN_Q8)
+    path = folder / MODELS[DESIGN_Q8].files[0].path
+    full = path.read_bytes()
+    runner.set_location(DESIGN_Q8, str(folder))
+    path.write_bytes(full[:-1])
+    assert models_by_state(client)[DESIGN_Q8] == "missing"
+    assert not runner.scan(str(folder))
+    path.write_bytes(full[:8] + struct.pack("<Q", 0) + full[16:])
+    assert not runner.scan(str(folder))
+    path.write_bytes(full)
+    assert models_by_state(client)[DESIGN_Q8] == "specified"
+    torch_model = "qwen3-tts-12hz-1.7b-voicedesign-safetensors-bf16"
+    for role in ("weights", "codec"):
+        torch_checkpoint(folder, torch_model)
+        path = folder / next(spec.path for spec in MODELS[torch_model].files if spec.role == role)
+        path.write_bytes(path.read_bytes()[:-1])
+        response = client.put(f"/admin/api/models/{torch_model}/location", json={"path": str(folder)})
+        assert response.status_code == 400 and "不完整" in response.json()["error"]["message"]
+
+
+def test_previews_outlive_their_model_and_do_not_wait_for_other_backends(server, tmp_path):
+    client, runner, _ = server
+    register(client, tmp_path, DESIGN_Q8)
+    other_started, resume = threading.Event(), threading.Event()
+
+    def slow_probe(key):
+        if key == "kokoro":
+            other_started.set()
+            resume.wait(5)
+        return probe(key)
+
+    runner.probe = slow_probe
+    runner.detect()
+    config = {"model_id": DESIGN_Q8, "runtime": CUDA, "input": "Hello", "seed": 0,
+              "params": {"language": "English", "instructions": "Calm"}}
+    try:
+        assert other_started.wait(2)
+        a, b = [ok(client.post("/admin/api/generations", json=config)) for _ in range(2)]
+        assert runner.backends["kokoro"]["state"] == "checking"
+    finally:
+        resume.set()
+        runner._detected()
+    runner.remove_location(DESIGN_Q8)
+    assert not set(models_by_state(client).values()) & set(service.READY)
+    assert len(ok(client.get("/admin/api/state"))["generations"]) == 2
+    assert client.get(f"/admin/api/generations/{a['id']}/audio").content.startswith(b"RIFF")
+    saved = ok(client.post(f"/admin/api/generations/{a['id']}/save", json={"name": "A"}))
+    assert saved["origin"]["seed"] == 0 and saved["origin"]["text"] == "Hello"
+    ok(client.delete(f"/admin/api/generations/{b['id']}"))
+    assert not runner.generations
+
+
+def test_single_instance_is_independent_of_ports_and_data_directory(tmp_path):
+    other = Settings.read(tmp_path / "other", port=29100, api_port=29101)
+    with cli.single_instance():
+        with pytest.raises(ValueError) as failure:
+            cli.serve(other, False)
+        assert failure.value.args[0] == Text("cli.alreadyRunning")
+        assert not other.root.exists()
+        result = subprocess.run([sys.executable, "-B", "-c",
+                                 "from tts_faster_runner.cli import single_instance\n"
+                                 "try:\n with single_instance(): pass\n"
+                                 "except ValueError as exc:\n assert exc.args[0].key == 'cli.alreadyRunning'\n"
+                                 "else: raise AssertionError('second service accepted')"], timeout=30)
+        assert result.returncode == 0
+    with cli.single_instance():
+        pass
+
+
+def test_detection_failures_are_terminal_and_logged(server, monkeypatch):
+    _, runner, _ = server
+    runner.settings.runtime_python["kokoro"] = 42
+    runner.detect(wait=True)
+    state = runner.state()
+    error = state["backends"]["kokoro"]
+    assert error["state"] == "error" and not error["install"] and not error["devices"]
+    assert "runtime_python" not in messages.render(error["message"], "en")
+    assert state["errors"] and "runtime_python.kokoro" in runner.log_tail("detection.log")
+    assert state["backends"]["qwentts"]["state"] == "ready"
+    runner.settings.runtime_python.clear()
+    monkeypatch.setattr(runner, "probe", lambda key: {"backend": {}})
+    runner.detect(wait=True)
+    assert all(item["state"] == "error" for item in runner.backends.values())
+    assert "KeyError" in runner.log_tail("detection.log")
+    monkeypatch.setattr(runner, "probe", probe)
+    runner.detect(wait=True)
+    assert runner.backends["kokoro"]["state"] == "ready"
+
+
+def test_import_failure_blocks_only_its_consumers(monkeypatch):
+    def load(name):
+        if name in ("torchaudio", "en_core_web_sm"):
+            raise OSError("broken native library")
+        return types.SimpleNamespace(KPipeline=object, KModel=object, FasterQwen3TTS=object)
+
+    monkeypatch.setattr(probes.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(probes.importlib, "import_module", load)
+    monkeypatch.setattr(probes, "_version", lambda name: "5.15.1")
+    monkeypatch.setitem(probes.FRAMEWORK_CHECKS, "pytorch", lambda: {"version": "2", "build": "CPU",
+                                                                   "devices": [{"id": "cpu", "name": "CPU"}]})
+    report = probes.check(BACKENDS["faster-qwen3-tts"])
+    assert report["backend"]["state"] == "unavailable"
+    assert "broken native library" in report["diagnostics"][0]
+    key = "kokoro"
+    view = service.environment_view(key, probes.check(BACKENDS[key]), "py", hardware())
+    assert view["state"] == "ready"
+    assert view["unavailable_languages"] == {"a": "en-core-web-sm", "b": "en-core-web-sm"}
+
+
+def test_physical_device_scheduling_and_worker_recheck(tmp_path, monkeypatch):
+    key = "faster-qwen3-tts"
+    report = probe(key)
+    report["framework"]["devices"] = [{"id": GPU1, "target": "cuda:0"}]
+    cards = hardware(TURING | {"capability": "6.1"},
+                     TURING | {"index": 1, "id": GPU1, "name": "Ada", "capability": "8.9"})
+    view = service.environment_view(key, report, "py", cards)
+    assert view["state"] == "ready" and not view["framework"]["install"]
+    assert view["devices"] == [{"id": GPU1, "name": "Ada", "index": 1, "target": "cuda:0"}]
+    pool = inference.Inference(Settings.read(tmp_path))
+    pool.configure(key, view)
+    workers = []
+
+    class Worker:
+        def __init__(self, python, runtime, log):
+            self.key = inference.runtime_key(runtime)
+            self.model_id, self.backend, self.target = runtime["model_id"], runtime["backend"], runtime["device"]
+            self.closed = False
+            workers.append(self)
+
+        def call(self, op, request):
+            if request:
+                pool.configure(key, request)
+                assert not self.closed
+            return bytes(4)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(inference, "Worker", Worker)
+    runtime = {"model_id": "A", "backend": key, "device": GPU1, "paths": {"weights": "A"}}
+    pool.synthesize(runtime, {})
+    assert list(pool.loaded()) == [GPU1] and workers[0].target == "cuda:0"
+    pool.configure(key, view)
+    pool.synthesize(runtime, view | {"version": "2"})
+    assert len(workers) == 1 and workers[0].closed and not pool.loaded()
+    pool.synthesize(runtime, {})
+    moved = view | {"version": "2", "devices": [view["devices"][0] | {"target": "cuda:1"}]}
+    pool.configure(key, moved)
+    assert workers[1].closed
+    pool.synthesize(runtime, {})
+    assert workers[2].target == "cuda:1"
+    pool.close()

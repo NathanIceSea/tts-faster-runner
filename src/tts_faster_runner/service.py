@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 
 from . import probe as probes
@@ -18,10 +19,10 @@ from .audio import MAX_SAMPLE_BYTES, RATE, encode, read_wav, sample_length_ok
 from .catalog import (BACKENDS, FRAMEWORKS, MODELS, TORCH_INDEX, compute_capability, device_kinds, supported,
                       torch_cuda_build, usable_gpus, valid_device)
 from .database import Database, RunnerError, now
-from .inference import NO_WINDOW, Inference, child_env
+from .inference import NO_WINDOW, Inference, RollingLog, child_env
 from .messages import Joined, Text, describe, load, quoted
 from .text import plan_text
-from .verify import check, locate, scan
+from .verify import check, locate, managed, normalized, path_key, scan
 
 READY = ("downloaded", "specified")
 GENERATION_LIMIT = 30
@@ -37,22 +38,15 @@ def run_probe(settings):
     """Check an inference backend in the Python it will actually run in."""
     def probe(backend):
         python = settings.runtime_python.get(backend, sys.executable)
-        try:
-            result = subprocess.run([python, "-m", "tts_faster_runner.probe", backend], capture_output=True,
-                                    text=True, encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT,
-                                    env=child_env(), creationflags=NO_WINDOW)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return {"python": python, "backend": {"state": "unavailable",
-                                                  "message": Text("probe.cannotRun", detail=str(exc))}}
+        result = subprocess.run([python, "-m", "tts_faster_runner.probe", backend], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=PROBE_TIMEOUT,
+                                env=child_env(), creationflags=NO_WINDOW)
+        if result.returncode:
+            raise RuntimeError(f"Probe exited with {result.returncode}: {result.stderr[-8192:]}")
         for line in reversed(result.stdout.splitlines()):
             if line.startswith("{"):
-                try:
-                    return json.loads(line)
-                except ValueError:
-                    break
-        lines = result.stderr.strip().splitlines()
-        return {"python": python, "backend": {"state": "unavailable",
-                                              "message": lines[-1] if lines else Text("probe.noResult")}}
+                return json.loads(line)
+        raise RuntimeError(f"No probe report: {result.stderr[-8192:]}")
     return probe
 
 
@@ -62,6 +56,10 @@ def python_command(python):
     if WINDOWS:
         return "& '" + python.replace("'", "''") + "' -m "
     return shlex.quote(python) + " -m "
+
+
+def card_label(gpu):
+    return {key: gpu[key] for key in ("id", "name", "index")}
 
 
 def framework_advice(key, found, gpus, command):
@@ -82,14 +80,17 @@ def framework_advice(key, found, gpus, command):
             options.append({"label": Text("framework.pytorch.cuda"),
                             "command": command + f"pip install torch --index-url {TORCH_INDEX}{build}"})
         if cards and not build:
-            return options, [{"id": gpu["id"], "name": gpu["name"]} for gpu in cards], Text("framework.pytorch.driverTooOld")
+            return options, [card_label(gpu) for gpu in cards], Text("framework.pytorch.driverTooOld")
         return options, [], ""
     reached = {device["id"] for device in found.get("devices", [])}
-    unusable = [{"id": gpu["id"], "name": gpu["name"]} for gpu in cards if gpu["id"] not in reached]
+    unusable = [card_label(gpu) for gpu in cards if gpu["id"] not in reached]
     if found.get("state") != "ready" or not unusable:
         return [], [], ""
     if not build:
         return [], unusable, Text("framework.pytorch.driverTooOld")
+    if found.get("build") != "CPU":
+        # A CUDA build may have been given a restricted device list. Reinstalling cannot change that.
+        return [], unusable, ""
     # Swap only torch: reinstalling it with its dependencies would take their versions from PyTorch's index too,
     # downgrading unrelated packages.
     switch = {"label": Text("framework.pytorch.cuda"),
@@ -108,10 +109,14 @@ def environment_view(key, report, python, hardware):
     backend = report.get("backend", {})
     found = report.get("framework", {})
     gpus = hardware.get("gpus") or []
-    usable = {gpu["id"] for gpu in usable_gpus(key, gpus)}
+    usable = {gpu["id"]: gpu for gpu in usable_gpus(key, gpus)}
     kinds = device_kinds(key)
-    devices = [device for device in found.get("devices", [])
-               if (device["id"] == "cpu" and "cpu" in kinds) or device["id"] in usable]
+    devices = []
+    for device in found.get("devices", []):
+        if device["id"] == "cpu" and "cpu" in kinds:
+            devices.append(device)
+        elif device["id"] in usable:
+            devices.append(card_label(usable[device["id"]]) | {"target": device["target"]})
     install, unusable, unusable_reason = ([], [], "") if impossible else framework_advice(key, found, gpus, command)
     items = report.get("libraries") or [{} for _ in spec.libraries]
     libraries = [{"id": library.id, "label": library.label, "state": item.get("state", "missing"),
@@ -128,7 +133,7 @@ def environment_view(key, report, python, hardware):
         state, message = "unavailable", Text("probe.noUsableCard", framework=framework.label)
     return {
         "label": spec.label, "state": state, "version": backend.get("version", ""),
-        "message": message, "python": python,
+        "message": message, "python": python, "python_version": report.get("python_version"),
         "install": "" if backend.get("installed") or impossible else command + spec.install,
         "framework": {"id": framework.id, "label": framework.label, "state": framework_state,
                       "version": found.get("version", ""), "build": found.get("build", ""),
@@ -181,6 +186,8 @@ class Runner:
         self.probe = probe or run_probe(settings)
         self.check_hardware = hardware or probes.hardware
         self.lock = threading.Lock()
+        self.checked = threading.Condition(self.lock)
+        self.probe_log_lock = threading.Lock()
         self.downloads = {}
         self.backends = {key: checking_view(key) for key in BACKENDS}
         self.hardware = {"state": "checking"}
@@ -208,6 +215,20 @@ class Runner:
 
     # Runtime environment
 
+    def _probe_error(self, source, detail):
+        message = Text("probe.error", source=source)
+        self._error(message)
+        try:
+            with self.probe_log_lock:
+                log = RollingLog(self.settings.root / "detection.log")
+                try:
+                    log.write(f"=== {now()} {source} ===\n{detail.rstrip()}\n")
+                finally:
+                    log.close()
+        except OSError:
+            print(f"{source}: {detail}", file=sys.stderr)
+        return message
+
     def detect(self, wait=False):
         with self.lock:
             if not (self.detection and self.detection.is_alive()):
@@ -218,13 +239,16 @@ class Runner:
         if wait:
             self._detected()
 
-    def _detected(self):
-        """Wait for detection in progress. Requests that act on its verdict (client calls, generations) wait,
-        rather than fail during the seconds after a start or a new check."""
-        with self.lock:
+    def _detected(self, backend=None):
+        """A synthesis request can start as soon as its own backend finishes checking."""
+        with self.checked:
+            if backend is not None:
+                if backend in self.backends:
+                    self.checked.wait_for(lambda: self.backends[backend]["state"] != "checking", PROBE_TIMEOUT + 60)
+                return
             thread = self.detection
         if thread:
-            thread.join(PROBE_TIMEOUT + 40)
+            thread.join(PROBE_TIMEOUT + 60)
 
     def _detect_all(self):
         """The machine first: its cards decide which backends it can run at all. Only those are checked, in
@@ -232,33 +256,47 @@ class Runner:
         self._detect_hardware()
         with self.lock:
             hardware = dict(self.hardware)
-        threads = []
-        for key in BACKENDS:
-            if supported(key, hardware.get("gpus") or []):
-                threads.append(threading.Thread(target=self._detect, args=(key, hardware), daemon=True))
-            else:
-                with self.lock:
-                    self.backends[key] = unsupported_view(key)
+        threads = [threading.Thread(target=self._detect, args=(key, hardware), daemon=True) for key in BACKENDS]
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(PROBE_TIMEOUT + 10)
+            thread.join()
+
+    def _backend_view(self, backend, hardware):
+        if not supported(backend, hardware.get("gpus") or []):
+            return unsupported_view(backend)
+        python = self.settings.runtime_python.get(backend, sys.executable)
+        if not isinstance(python, str) or not python.strip():
+            raise ValueError(f"runtime_python.{backend} must be a nonempty Python executable path")
+        report = self.probe(backend)
+        if report["backend"]["state"] not in ("ready", "unavailable"):
+            raise ValueError("Invalid backend detection result")
+        view = environment_view(backend, report, python, hardware)
+        if report.get("diagnostics"):
+            self._probe_error(view["label"], "\n".join(report["diagnostics"]))
+        return view
 
     def _detect(self, backend, hardware):
-        python = self.settings.runtime_python.get(backend, sys.executable)
         try:
-            report = self.probe(backend)
-        except Exception as exc:
-            report = {"backend": {"state": "unavailable", "message": describe(exc)}}
-        view = environment_view(backend, report, python, hardware)
-        with self.lock:
+            view = self._backend_view(backend, hardware)
+        except Exception:
+            message = self._probe_error(BACKENDS[backend].label, traceback.format_exc())
+            view = _placeholder_view(backend, "error", message)
+        try:
+            self.inference.configure(backend, view)
+        except Exception:
+            message = self._probe_error(BACKENDS[backend].label, traceback.format_exc())
+            view = _placeholder_view(backend, "error", message)
+        with self.checked:
             self.backends[backend] = view
+            self.checked.notify_all()
 
     def _detect_hardware(self):
         try:
             report = {"state": "ready", **self.check_hardware()}
-        except Exception as exc:
-            report = {"state": "unavailable", "message": str(exc), "gpus": [], "cpu": {}}
+        except Exception:
+            message = self._probe_error(Text("probe.hardware"), traceback.format_exc())
+            report = {"state": "error", "message": message, "gpus": [], "cpu": {}}
         with self.lock:
             self.hardware = report
 
@@ -272,15 +310,15 @@ class Runner:
         return {spec.role: str(directory / spec.path) for spec in model.files}
 
     @staticmethod
-    def _complete(model, paths):
+    def _download_problem(model, paths):
         for spec in model.files:
             path = Path(paths[spec.role])
-            if spec.role == "voices":
-                if not path.is_dir() or not any(path.glob("*.pt")):
-                    return False
-            elif not path.is_file() or path.stat().st_size != spec.size:
-                return False
-        return True
+            reason = check(spec, path)
+            if reason:
+                return reason
+            if spec.role != "voices" and path.stat().st_size != spec.size:
+                return Text("verify.invalid", name=path.name)
+        return None
 
     def _progress(self, model):
         """Bytes of this model's own files, finished or partial. Other models of the same repository download into
@@ -304,30 +342,35 @@ class Runner:
 
     def _model_state(self, model, location, downloaded, job):
         if location:
-            missing = [path for path in location.values() if not Path(path).exists()]
-            return {"state": "missing" if missing else "specified", "paths": location, "missing": missing}
+            for spec in model.files:
+                reason = check(spec, location[spec.role], exclude=self.settings.models_dir)
+                if reason:
+                    return {"state": "missing", "paths": location, "message": reason}
+            return {"state": "specified", "paths": location}
         if job and job["state"] == "running":
             return {"state": "downloading", "progress": self._progress(model)}
         paths = self._download_paths(model)
-        if downloaded and self._complete(model, paths):
-            return {"state": "downloaded", "paths": paths}
+        if downloaded:
+            try:
+                problem = self._download_problem(model, paths)
+            except OSError as exc:
+                problem = describe(exc)
+            if not problem:
+                return {"state": "downloaded", "paths": paths}
+            if job and job["state"] == "failed":
+                problem = job["message"]
+            return {"state": "damaged", "message": problem}
         if job and job["state"] == "failed":
             return {"state": "failed", "message": job["message"]}
         return {"state": "absent"}
 
-    def _model_states(self, db):
+    def _model_states(self, db, model_id=None):
         locations, downloaded = self.db.locations(db), self.db.downloaded(db)
         with self.lock:
             jobs = {key: {"state": value["state"], "message": value.get("message", "")}
                     for key, value in self.downloads.items()}
         return {model.id: self._model_state(model, locations.get(model.id), model.id in downloaded, jobs.get(model.id))
-                for model in MODELS.values()}
-
-    def _ready_paths(self, model, db):
-        state = self._model_state(model, self.db.locations(db).get(model.id), model.id in self.db.downloaded(db), None)
-        if state["state"] not in READY:
-            raise RunnerError(Text("error.modelNotReady", name=model.name), "model_unavailable", 409)
-        return state["paths"]
+                for model in MODELS.values() if model_id is None or model.id == model_id}
 
     def start_download(self, model_id):
         model = self.model(model_id)
@@ -388,9 +431,9 @@ class Runner:
             return {"state": "failed",
                     "message": Text("download.failed", detail=lines[-1] if lines else Text("download.exitCode", code=code))}
         paths = self._download_paths(model)
-        problems = [reason for spec in model.files if (reason := check(spec, paths[spec.role]))]
-        if problems:
-            return {"state": "failed", "message": Text("download.invalid", problems=Joined(problems, "clauses"))}
+        problem = self._download_problem(model, paths)
+        if problem:
+            return {"state": "failed", "message": Text("download.invalid", problems=problem)}
         with self.db.connect(write=True) as db:
             with self.lock:
                 job = self._job(model.id, process)
@@ -410,13 +453,8 @@ class Runner:
         process.terminate()
 
     def _paths_in_use(self, db, exclude):
-        used = set()
-        for model_id, paths in self.db.locations(db).items():
-            used.update(paths.values())
-        for model_id in self.db.downloaded(db):
-            if model_id != exclude and model_id in MODELS:
-                used.update(self._download_paths(MODELS[model_id]).values())
-        return used
+        return {path_key(Path(path)) for key in self.db.downloaded(db) if key != exclude and key in MODELS
+                for path in self._download_paths(MODELS[key]).values()}
 
     def delete_download(self, model_id):
         """Delete a model's downloaded files, keeping those other models still use. Workers holding the model let
@@ -431,9 +469,12 @@ class Runner:
             keep = self._paths_in_use(db, model.id)
             for spec in model.files:
                 path = Path(self._download_paths(model)[spec.role])
-                if str(path) in keep:
-                    continue
                 try:
+                    key = path_key(path)
+                    if not key.is_relative_to(normalized(self.settings.models_dir)):
+                        raise RunnerError(Text("error.outsideModels"), "delete_failed", 409)
+                    if key in keep:
+                        continue
                     if spec.role == "voices":
                         if path.exists():
                             shutil.rmtree(path)
@@ -445,23 +486,28 @@ class Runner:
         with self.lock:
             self.downloads.pop(model.id, None)
 
-    def _absolute(self, value):
+    def _external(self, value):
         path = Path(value.strip().strip('"')).expanduser()
         if not path.is_absolute():
-            # The models folder is a full path in this system's own form.
-            raise RunnerError(Text("error.absolutePath", path=str(self.settings.models_dir)))
-        return path
+            raise RunnerError(Text("error.absolutePath"))
+        try:
+            if managed(path, self.settings.models_dir):
+                raise RunnerError(Text("verify.managed"))
+            # Keep a file symlink's name and containing directory, e.g. a Hugging Face snapshot.
+            return path.parent.resolve(strict=True) / path.name if path.is_file() else path.resolve(strict=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RunnerError(Text("error.pathNotFound")) from exc
 
     def set_location(self, model_id, value):
         model = self.model(model_id)
-        target = self._absolute(value)
+        target = self._external(value)
         if target.is_file():
             directory, preferred = target.parent, target
         elif target.is_dir():
             directory, preferred = target, None
         else:
             raise RunnerError(Text("error.pathNotFound"))
-        paths, problems = locate(model, directory, preferred)
+        paths, problems = locate(model, directory, preferred, exclude=self.settings.models_dir)
         if problems:
             raise RunnerError(Text("error.noModelFiles", problems=Joined(problems, "clauses")), "assets_unavailable")
         with self.db.connect(write=True) as db:
@@ -477,19 +523,21 @@ class Runner:
             self.db.remove_location(model_id, db)
         self.inference.release(model_id)
 
-    def scan(self, value):
-        root = self._absolute(value)
+    def _scan(self, value, models):
+        root = self._external(value)
         if not root.is_dir():
             raise RunnerError(Text("error.folderNotFound"))
-        found = scan(root, MODELS.values())
+        return scan(root, models, exclude=self.settings.models_dir)
+
+    def scan(self, value):
+        found = self._scan(value, MODELS.values())
         with self.db.connect() as db:
             states = self._model_states(db)
         return [item | {"name": MODELS[item["model_id"]].name, "state": states[item["model_id"]]["state"]}
                 for item in found]
 
     def apply_scan(self, value, model_ids):
-        root = self._absolute(value)
-        found = scan(root, [MODELS[key] for key in model_ids if key in MODELS])
+        found = self._scan(value, [MODELS[key] for key in model_ids if key in MODELS])
         with self.db.connect(write=True) as db:
             for item in found:
                 self.db.set_location(item["model_id"], item["paths"], db)
@@ -542,19 +590,21 @@ class Runner:
             result[param.key] = value
         return result
 
-    def _config(self, data, db):
+    def _config(self, data, db, states, backends):
         """Check that a configuration is valid, saved as a voice or not: a ready model, one of its backends, a device
         that backend can drive, and params the model accepts. Once detection has reported a backend, only the
         devices it found are valid; while it is unknown, the device must at least suit the backend's framework.
         Whether a valid configuration can run right now is _problem's question."""
         model = self.model(data["model_id"])
-        paths = self._ready_paths(model, db)
+        status = states[model.id]
+        if status["state"] not in READY:
+            raise RunnerError(Text("error.modelNotReady", name=model.name), "model_unavailable", 409)
+        paths = status["paths"]
         runtime = {"backend": data["runtime"].get("backend"), "device": data["runtime"].get("device") or ""}
         if runtime["backend"] not in model.backends:
             raise RunnerError(Text("error.backendUnsupported"))
-        with self.lock:
-            backend = self.backends[runtime["backend"]]
-            detected = {device["id"] for device in backend["devices"]} if backend["state"] == "ready" else None
+        backend = backends[runtime["backend"]]
+        detected = {device["id"] for device in backend["devices"]} if backend["state"] == "ready" else None
         if backend["state"] == "unsupported":
             raise RunnerError(Text("error.backendUnsupportedHere", backend=backend["label"]))
         if not valid_device(runtime["backend"], runtime["device"]) or (
@@ -562,9 +612,9 @@ class Runner:
             raise RunnerError(Text("error.deviceInvalid"))
         return model, paths, runtime, self._check_params(model, paths, data["params"], db)
 
-    def _context(self, db):
+    def _context(self, db, model_id=None):
         """What _problem needs: every model's state and the detected runtime environment."""
-        states = self._model_states(db)
+        states = self._model_states(db, model_id)
         with self.lock:
             backends = {key: dict(value) for key, value in self.backends.items()}
         return states, backends
@@ -577,7 +627,7 @@ class Runner:
             return Text("problem.modelRemoved")
         status = states[model.id]
         if status["state"] not in READY:
-            return Text("problem.modelMissing" if status["state"] == "missing" else "problem.modelNotReady")
+            return Text("problem.modelMissing" if status["state"] in ("missing", "damaged") else "problem.modelNotReady")
         runtime = config["runtime"]
         if runtime["backend"] not in model.backends:
             return Text("problem.backendUnsupported", backend=runtime["backend"])
@@ -589,7 +639,9 @@ class Runner:
         if backend["state"] != "ready":
             return Text("problem.backendUnavailable", backend=backend["label"])
         if runtime["device"] not in {device["id"] for device in backend["devices"]}:
-            return Text("problem.deviceUnavailable", backend=backend["label"], device=runtime["device"])
+            gpu = next((g for g in self.hardware.get("gpus", []) if g["id"] == runtime["device"]), None)
+            label = f"GPU {gpu['index']}" if gpu else ("CPU" if runtime["device"] == "cpu" else "GPU")
+            return Text("problem.deviceUnavailable", backend=backend["label"], device=label)
         params = config["params"]
         language = model.param("language")
         library = backend["unavailable_languages"].get(params.get("language")) if language else None
@@ -607,7 +659,7 @@ class Runner:
 
     def voice_save(self, data, key=None):
         with self.db.connect(write=True) as db:
-            model, _, runtime, params = self._config(data, db)
+            model, _, runtime, params = self._config(data, db, *self._context(db, data["model_id"]))
             record = {"name": data["name"], "model_id": model.id, "runtime": runtime,
                       "sample_id": params.pop("sample_id", None), "params": params}
             row = (self.db.update("voices", key, record, db) if key
@@ -710,10 +762,11 @@ class Runner:
     def generate(self, data):
         """Render a configuration being tuned. The record keeps the configuration and the seed, which reproduce the
         audio, and the reference audio's name as it was; never the voice the configuration came from."""
-        self._detected()
+        self._detected(data["runtime"]["backend"])
         with self.db.connect() as db:
-            model, paths, runtime, params = self._config(data, db)
-            problem = self._problem({"model_id": model.id, "runtime": runtime, "params": params}, *self._context(db))
+            context = self._context(db, data["model_id"])
+            model, paths, runtime, params = self._config(data, db, *context)
+            problem = self._problem({"model_id": model.id, "runtime": runtime, "params": params}, *context)
             if problem:
                 raise RunnerError(Text("error.configUnavailable", reason=problem), "voice_unavailable", 409)
             sample = self._reference(params.get("sample_id"), db)
@@ -772,14 +825,15 @@ class Runner:
 
     def speech(self, data):
         voice_id = data["voice"] if isinstance(data["voice"], str) else data["voice"]["id"]
-        self._detected()
         with self.db.connect() as db:
             voice = self._voice_view(self.db.get("voices", voice_id, db))
-            problem = self._problem(voice, *self._context(db))
+            self._detected(voice["runtime"]["backend"])
+            states, backends = self._context(db, voice["model_id"])
+            problem = self._problem(voice, states, backends)
             if problem:
                 raise RunnerError(Text("error.voiceUnavailable", reason=problem), "voice_unavailable", 409)
             model = MODELS[voice["model_id"]]
-            runtime = {"model_id": model.id, **voice["runtime"], "paths": self._ready_paths(model, db)}
+            runtime = {"model_id": model.id, **voice["runtime"], "paths": states[model.id]["paths"]}
             sample = self._reference(voice["params"].get("sample_id"), db)
         if data["model"] not in ("tts-1", model.id):
             raise RunnerError(Text("error.modelMismatch"), "model_mismatch")

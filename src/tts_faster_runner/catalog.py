@@ -61,7 +61,7 @@ SAMPLE_TEXTS = {
 # Kokoro voice files start with a language letter and a gender letter.
 KOKORO_VOICE_LANGUAGE = {"af": "a", "am": "a", "bf": "b", "bm": "b", "zf": "z", "zm": "z"}
 KOKORO_VOICE_PATTERN = "voices/[abz][fm]_*.pt"
-CUDA_DEVICE = re.compile(r"cuda:(?:0|[1-9][0-9]?)\Z")
+GPU_ID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 SPEAKER_NAME = re.compile(r"[a-z0-9_]+\Z")
 
 
@@ -152,7 +152,7 @@ def device_kinds(backend):
 
 def valid_device(backend, device):
     kinds = device_kinds(backend)
-    return (device == "cpu" and "cpu" in kinds) or ("cuda" in kinds and bool(CUDA_DEVICE.fullmatch(device or "")))
+    return (device == "cpu" and "cpu" in kinds) or ("cuda" in kinds and bool(GPU_ID.fullmatch(device or "")))
 
 
 def compute_capability(gpu):

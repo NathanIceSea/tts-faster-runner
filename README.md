@@ -149,7 +149,7 @@ export TTS_FASTER_RUNNER_DATA_DIR="$HOME/tts-faster-runner-data"
 /opt/tts-faster-runner-env/bin/python -m tts_faster_runner serve
 ```
 
-To access the admin interface, open the token-bearing URL printed at startup or let Runner open it automatically with `--open` on a machine with a browser.
+To access the admin interface, open the token-bearing URL printed at startup or let Runner open it automatically with `--open` on a machine with a browser. Runner runs one service instance at a time, even if you choose other ports or a different data directory.
 
 ## Generate audio
 
@@ -157,7 +157,7 @@ To access the admin interface, open the token-bearing URL printed at startup or 
 - In **Models**, download compatible weights, select existing local files, or use the folder scan to recognize several local models at once.
 - In **Studio**, choose a model, backend, and device, then set the voice parameters or import an existing voice to compare adjustments. After generating audio, use **Save as new voice** to get a voice ID for clients or **Save as sample** to keep the audio.
 
-Use an existing audio sample for cloning from **Samples**, or generate one with a voice description first and use it as the reference for a Base model. The sample library accepts uploaded or recorded 16-bit PCM WAV audio from 8 to 96 kHz (mono or stereo, 0.25 to 120 seconds, up to 12 MiB). In Studio, a fixed seed helps repeat a generation or compare changes to a description.
+Use an existing audio sample for cloning from **Samples**, or generate one with a voice description first and use it as the reference for a Base model. The sample library accepts uploaded or recorded 16-bit PCM WAV audio from 8 to 96 kHz (mono or stereo, 0.25 to 120 seconds, up to 12 MiB). In Studio, **Load settings** keeps your current text and seed. To repeat an earlier run, copy its text and seed from the result card.
 
 ## Update or uninstall
 
@@ -208,7 +208,7 @@ curl -f http://127.0.0.1:17801/v1/audio/speech \
 
 ## Storage and configuration
 
-- Downloaded weights go to `models/` in the data directory by default. To store them elsewhere, set `models_dir` to an absolute path in `server.toml` in the data directory. Existing model files stay in the location you selected.
+- Downloaded weights go to `models/` in the data directory by default. To store them elsewhere, set `models_dir` to an absolute path in `server.toml` in the data directory. This directory is reserved for downloads. Select existing model files outside it, where they remain under your control.
 - To move your data, stop Runner, copy the data directory, and start with the new path. Update any configured paths to external model files if those files moved.
 - The installation path determines where the virtual environment is stored. To choose where package downloads are cached, set `UV_CACHE_DIR` or `PIP_CACHE_DIR` before running the corresponding installer.
 

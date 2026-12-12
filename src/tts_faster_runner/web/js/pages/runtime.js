@@ -99,11 +99,11 @@ function render(root) {
     devices = emptyCard(t('runtime.checking'));
   } else {
     const gpus = hardware.gpus ?? [];
-    const note = hardware.state === 'unavailable' ? hardware.message : gpus.length ? '' : t('runtime.noGpu');
+    const note = hardware.state === 'error' ? hardware.message : gpus.length ? '' : t('runtime.noGpu');
     devices = html`${list([
       item({title: 'CPU', meta: [facts([hardware.cpu?.name,
         hardware.cpu?.threads && t('runtime.threads', {count: hardware.cpu.threads})])]}),
-      ...gpus.map(gpu => item({title: gpu.name, meta: [facts([gpu.id, gpu.memory && t('runtime.vram', {gb: gpu.memory}),
+      ...gpus.map(gpu => item({title: deviceLabel(gpu), meta: [facts([gpu.memory && t('runtime.vram', {gb: gpu.memory}),
         gpu.capability && t('runtime.capability', {value: gpu.capability}),
         gpu.driver && t('runtime.driver', {version: gpu.driver}), gpu.cuda && 'CUDA ' + gpu.cuda])]})),
     ])}${note && html`<p class="hint section-note">${note}</p>`}`;
@@ -112,7 +112,8 @@ function render(root) {
   root.innerHTML = String(html`${pageHead(t('page.runtime'), button(t('runtime.detect'), 'runtime-detect'))}
     ${section(t('runtime.backends'), list(backendItems))}
     ${section(t('runtime.frameworks'), list(frameworkItems))}
-    ${section(t('runtime.libraries'), libraryItems.length ? list(libraryItems) : emptyCard(t('runtime.checking')))}
+    ${section(t('runtime.libraries'), libraryItems.length ? list(libraryItems) :
+      emptyCard(t(backends.some(([, b]) => b.state === 'checking') ? 'runtime.checking' : 'common.none')))}
     ${section(t('runtime.devices'), devices)}`);
 }
 

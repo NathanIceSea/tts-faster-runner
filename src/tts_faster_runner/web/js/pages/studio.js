@@ -47,7 +47,7 @@ export function useConfig(config, source = '') {
 
 // What the editor's choices depend on; when it changes, the editor redraws.
 const basis = () => JSON.stringify([
-  Object.entries(state.backends).map(([id, backend]) => [id, backend.state, backend.devices?.map(device => device.id),
+  Object.entries(state.backends).map(([id, backend]) => [id, backend.state, backend.devices,
     backend.unavailable_languages]),
   state.models.map(model => [model.id, model.status.state, model.speakers.length]),
   state.samples.map(sample => [sample.id, sample.name, Boolean(sample.transcript)]),
@@ -57,7 +57,11 @@ function ensureConfig() {
   if (modelOf(studio.config?.model_id)) return;
   const voice = state.voices.find(entry => !entry.problem || entry.checking);
   if (voice) useConfig(configOf(voice), voice.id);
-  else useConfig(blankConfig(), '');
+  else {
+    const config = blankConfig();
+    if (config) useConfig(config);
+    else studio.config = null;
+  }
 }
 
 // Layout: the form on the left, results on the right; each fills the page height and scrolls on its own.
@@ -65,6 +69,7 @@ function ensureConfig() {
 function layout() {
   return html`${pageHead(t('page.studio'))}
     <div class="studio">
+      <div data-part="no-models">${emptyCard(t('voices.noModels'), link(t('voices.goModels'), 'models'))}</div>
       <form class="card studio-form">
         <div class="studio-head">
           <select name="source" aria-label="${t('studio.importLabel')}"></select>
@@ -73,6 +78,7 @@ function layout() {
         </div>
         <div class="studio-body">
           <div class="studio-config"></div>
+          <div class="studio-missing" data-part="missing">${link(t('voices.goModels'), 'models')}</div>
           <div class="studio-text">${textarea('input', t('studio.text'), studio.text, {required: true, maxlength: 4096, rows: 5})}
             ${input('seed', t('studio.seedField'), studio.seed, {type: 'number', min: 0, max: SEED_MAX, step: 1,
               inputmode: 'numeric', autocomplete: 'off', placeholder: t('studio.seedRandom')})}</div>
@@ -118,8 +124,12 @@ function showEdited() {
 
 // Update everything around the editor without redrawing it, so typing and playback continue.
 function update() {
+  updateResults();
   const config = studio.config;
   const form = root.querySelector('.studio-form');
+  form.hidden = !config;
+  part('no-models').hidden = Boolean(config);
+  if (!config) return;
   if (studio.source && !voiceOf(studio.source)) studio.source = '';
 
   // The import choice keeps what the user picked until the voices or the source change.
@@ -145,13 +155,18 @@ function update() {
   }
 
   const run = form.querySelector('[type=submit]');
-  run.disabled = generating;
+  const ready = usable(modelOf(config.model_id));
+  part('missing').hidden = ready;
+  run.disabled = generating || !ready;
+  form.querySelector('[data-action="studio-save"]').disabled = !ready;
   run.querySelector('span').textContent = generating ? t('studio.generating') : t('studio.generate');
   const cold = state.loaded[config.runtime.device]?.model_id !== config.model_id;
-  part('hint').textContent = !generating && cold ? t('studio.modelCold') : '';
+  part('hint').textContent = ready && !generating && cold ? t('studio.modelCold') : '';
   part('error').textContent = failure;
   part('error').hidden = !failure;
+}
 
+function updateResults() {
   const results = root.querySelector('.results');
   syncChildren(results, state.generations, entry => entry.id, resultItem);
   part('empty').hidden = Boolean(state.generations.length);
@@ -190,11 +205,6 @@ function bind() {
 
 function render(page) {
   root = page;
-  if (!state.models.some(usable)) {
-    page.innerHTML = String(html`${pageHead(t('page.studio'))}${emptyCard(t('voices.noModels'), link(t('voices.goModels'), 'models'))}`);
-    editor = null;
-    return;
-  }
   ensureConfig();
   if (!page.querySelector('.studio')) {
     page.innerHTML = String(layout());
@@ -203,7 +213,7 @@ function render(page) {
     shownVoices = '';
     bind();
   }
-  if (!editor || editorBasis !== basis()) {
+  if (studio.config && (!editor || editorBasis !== basis())) {
     editorBasis = basis();
     editor = voiceEditor(page.querySelector('.studio-config'), studio.config, {basics: false, onChange: () => {
       keep();
@@ -255,13 +265,11 @@ export default {
       studio.source = voice.id;
       keep();
     }}),
-    // The configuration and the seed come back, so generating again renders the same audio; the import
-    // choice stays, so 已改动 still compares with it.
+    // Keep both run inputs, including an empty seed and the current language's example sentence.
     'studio-load': id => {
       const entry = byId(state.generations, id);
+      studio.typed = true;
       useConfig(entry, studio.source);
-      studio.seed = String(entry.seed);
-      keep();
       rerender();
       notice(t('studio.loadedConfig'));
     },
